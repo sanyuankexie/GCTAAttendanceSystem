@@ -1,8 +1,11 @@
 server:
-  port: 8088
+  port: ${SERVER_PORT:8088}
+
 spring:
-  profiles:
-    active: dev   #dev prod test  打包记得开启prod生产模式，这样子才有日志保存
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 20MB
   mvc:
     view:
       prefix: classpath:/templates/
@@ -11,34 +14,60 @@ spring:
     default-property-inclusion: non_null
   mail:
     protocol: smtp
-    host: smtp.exmail.qq.com
+    host: ${MAIL_HOST:smtp.exmail.qq.com}
+    port: ${MAIL_PORT:465}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
     default-encoding: UTF-8
     properties:
-      smtp:
-        socketFactory:
-          port: 465
-          class: javax.net.ssl.SSLSocketFactory
+      mail:
+        smtp:
+          auth: true
+          connectiontimeout: 5000
+          timeout: 10000
+          writetimeout: 10000
+          ssl:
+            enable: true
+          socketFactory:
+            port: ${MAIL_PORT:465}
+            class: javax.net.ssl.SSLSocketFactory
+            fallback: false
   datasource:
-    druid:
-      initial-size: 5
-      min-idle: 5
-      max-active: 20
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/gctaattend?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false
-      #    url: jdbc:mysql://kexie2:3306/gctaattend?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false
-      #url: jdbc:mysql://119.29.192.108:3306/gctaattend?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false
-    username: root
-    password: 123456
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/gctaattend?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:}
+    hikari:
+      pool-name: AttendanceHikariPool
+      minimum-idle: 5
+      maximum-pool-size: 20
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+  flyway:
+    enabled: ${FLYWAY_ENABLED:false}
+    baseline-on-migrate: false
+    locations: classpath:db/migration
 
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
-#    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl #mybatis日志
-  mapper-locations: classpath:mapper/*.xml
+  mapper-locations: classpath*:mapper/*.xml
 
+minio:
+  end-point: ${MINIO_ENDPOINT:}
+  access-key: ${MINIO_ACCESS_KEY:}
+  secret-key: ${MINIO_SECRET_KEY:}
+  bucket-name: ${MINIO_BUCKET:}
 
 attendance:
-  term: '2023_2024_2'  #学期 1 2表示上下学期
-  week: '2023-2-26'  #第一周星期一
-  grade: 23
-  path: ./logs
+  term: ${ATTENDANCE_TERM:2023_2024_2}
+  week: ${ATTENDANCE_WEEK:2024-02-26}
+  grade: ${ATTENDANCE_GRADE:23}
+  password: ${ATTENDANCE_PASSWORD:}
+  jwt-secret: ${ATTENDANCE_JWT_SECRET:}
+  mail-target: ${ATTENDANCE_MAIL_TARGET:}
+  mail-sender: ${ATTENDANCE_MAIL_SENDER:official@kexie.space}
+  minio-public-url: ${ATTENDANCE_MINIO_PUBLIC_URL:}
+  cors-allowed-origins: ${ATTENDANCE_CORS_ALLOWED_ORIGINS:*}
+  path: ${ATTENDANCE_LOG_PATH:./logs}

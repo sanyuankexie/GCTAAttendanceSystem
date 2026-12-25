@@ -1,0 +1,7 @@
+spring:
+  flyway:
+    enabled: ${FLYWAY_ENABLED:true}
+
+logging:
+  level:
+    org.sanyuankexie.attendance: debug
