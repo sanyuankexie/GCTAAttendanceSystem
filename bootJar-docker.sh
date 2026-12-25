@@ -1,10 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
 docker run --rm \
--v "$PWD:/workspace" \
--w /workspace \
-mcr.microsoft.com/openjdk/jdk:17-ubuntu \
-/bin/bash -c "chmod +x ./gradlew && ./gradlew bootJar"
-
-# docker run --name kexie-attendance --network=host --rm kexie-attendance
-# docker build -t kexie-attendance . ; docker tag kexie-attendance docker.kexie.space/kexie/kexie-attendance:latest; docker push docker.kexie.space/kexie/kexie-attendance:latest
+  -v "$PWD:/workspace" \
+  -w /workspace \
+  eclipse-temurin:21-jdk \
+  bash -c "chmod +x ./gradlew && ./gradlew bootJar --no-daemon"
