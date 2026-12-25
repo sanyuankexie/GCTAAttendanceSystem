@@ -3,196 +3,266 @@ package org.sanyuankexie.attendance.service;
 import lombok.extern.slf4j.Slf4j;
 import org.sanyuankexie.attendance.common.DTO.AppealDealDTO;
 import org.sanyuankexie.attendance.common.DTO.AppealQueryDTO;
+import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
+import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.common.helper.PageResultHelper;
+import org.sanyuankexie.attendance.common.security.AdminAuthContext;
 import org.sanyuankexie.attendance.mapper.AppealRecordMapper;
+import org.sanyuankexie.attendance.mapper.AttendanceRecordMapper;
 import org.sanyuankexie.attendance.mapper.UserMapper;
 import org.sanyuankexie.attendance.model.AppealRecord;
 import org.sanyuankexie.attendance.model.AppealRequest;
+import org.sanyuankexie.attendance.model.AttendanceRecord;
 import org.sanyuankexie.attendance.model.SystemInfo;
 import org.sanyuankexie.attendance.model.User;
 import org.sanyuankexie.attendance.thread.EmailThread;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import javax.annotation.Resource;
 import java.util.List;
+import java.util.UUID;
 
 @Service
 @Slf4j
 public class AppealService {
 
-    @Resource
-    private SystemInfo systemInfo;
+    private static final int DEFAULT_PAGE_SIZE = 10;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_PAGE_NUM = 10_000;
 
-    @Resource
-    private AppealRecordMapper appealRecordMapper;
+    private final SystemInfo systemInfo;
+    private final AppealRecordMapper appealRecordMapper;
+    private final AttendanceRecordMapper attendanceRecordMapper;
+    private final UserMapper userMapper;
+    private final UserService userService;
+    private final MailService mailService;
+    private final ThreadPoolTaskExecutor threadPoolTaskExecutor;
 
-    @Resource
-    private UserMapper userMapper;
-
-    @Resource
-    private UserService userService;
-
-    @Resource
-    private MailService mailService;
-
-    @Resource
-    ThreadPoolTaskExecutor threadPoolTaskExecutor;
-
-    public AppealService(SystemInfo systemInfo) {
+    public AppealService(
+            SystemInfo systemInfo,
+            AppealRecordMapper appealRecordMapper,
+            AttendanceRecordMapper attendanceRecordMapper,
+            UserMapper userMapper,
+            UserService userService,
+            MailService mailService,
+            ThreadPoolTaskExecutor threadPoolTaskExecutor
+    ) {
         this.systemInfo = systemInfo;
+        this.appealRecordMapper = appealRecordMapper;
+        this.attendanceRecordMapper = attendanceRecordMapper;
+        this.userMapper = userMapper;
+        this.userService = userService;
+        this.mailService = mailService;
+        this.threadPoolTaskExecutor = threadPoolTaskExecutor;
     }
 
-
     @Transactional
-    public Object uploadAppeal(AppealRequest appealRequest) {
-        AppealRecord appealRecord = new AppealRecord();
+    public String uploadAppeal(AppealRequest appealRequest) {
+        User requestUser = appealRequest.getAppealUser();
+        if (requestUser == null || requestUser.getId() == null) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "申诉人不能为空");
+        }
+        User dbUser = userMapper.lockByUserId(requestUser.getId());
+        if (dbUser == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, requestUser.getId());
+        }
+
+        UserService.parseAndValidateHours(appealRequest.getRequireAddTime(), false);
+        String normalizedRequireAddTime = appealRequest.getRequireAddTime().trim();
+
+        String rawSignRecordId = appealRequest.getSignRecordId();
+        String signRecordId = (rawSignRecordId == null || rawSignRecordId.isBlank())
+                ? null
+                : rawSignRecordId.trim();
+        String term = systemInfo.getTerm();
+        if (signRecordId != null) {
+            AttendanceRecord signRecord = attendanceRecordMapper.selectRecordById(signRecordId);
+            if (signRecord == null) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "关联的签到记录不存在");
+            }
+            if (!dbUser.getId().equals(signRecord.getUserId())) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不能申诉他人的签到记录");
+            }
+            if (!term.equals(signRecord.getTerm())) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "只能申诉当前学期的签到记录");
+            }
+            if (appealRecordMapper.countActiveBySignRecordId(signRecordId) > 0) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "该签到记录已存在待处理或已通过的申诉");
+            }
+        }
+
         long nowTime = System.currentTimeMillis();
-        User user = appealRequest.getAppealUser();
-        String thisRecordId = Long.toString(nowTime) + user.getId();
+        String thisRecordId = nowTime + "_" + dbUser.getId() + "_" + UUID.randomUUID().toString().substring(0, 8);
+
+        AppealRecord appealRecord = new AppealRecord();
         appealRecord.setId(thisRecordId);
-        appealRecord.setSignRecordId(appealRequest.getSignRecordId());
-        appealRecord.setAppealUser(user);
-        appealRecord.setRequireAddTime(appealRequest.getRequireAddTime());
+        appealRecord.setSignRecordId(signRecordId);
+        appealRecord.setAppealUser(dbUser);
+        appealRecord.setRequireAddTime(normalizedRequireAddTime);
         appealRecord.setReason(appealRequest.getReason());
         appealRecord.setAppealImageUrls(appealRequest.getAppealImageUrls());
         appealRecord.setAppealTime(nowTime);
         appealRecord.setStatus(0);
-        appealRecord.setTerm(systemInfo.getTerm());
-        System.out.print(appealRecord);
+        appealRecord.setTerm(term);
+
         appealRecordMapper.insert(appealRecord);
-        sendMailRemindManager(user.getId());  // 发送邮件提醒对应正副部长及时处理该请求
+        runAfterCommit(() -> sendMailRemindManager(dbUser.getId()));
         return thisRecordId;
     }
-
 
     public void sendMailRemindManager(long studentId) {
         User user = userMapper.selectByUserId(studentId);
         if (user == null) {
-            throw new NullPointerException("user is null");
+            log.warn("发送申诉提醒失败: 找不到用户 {}", studentId);
+            return;
         }
         int department = mapDepartment(user.getDept());
         List<User> managers = userMapper.selectDepartmentManager(department);
-        Long target = 5201314L;
         for (User manager : managers) {
+            Long target = manager.getId();
             try {
-                target = manager.getId();
-                threadPoolTaskExecutor.execute(new EmailThread(mailService, target, "RemindManager.html", "[科协事务]: 有新的申诉需要处理", null));
+                threadPoolTaskExecutor.execute(
+                        new EmailThread(mailService, target, "RemindManager.html", "[科协事务]: 有新的申诉需要处理", null)
+                );
                 log.info("<System><{}>已发送提醒成功", target);
             } catch (Exception e) {
-                log.error("<System><{}>事务提醒发生了一些错误", target);
+                log.error("<System><{}>事务提醒发生了一些错误", target, e);
             }
         }
     }
 
-    /**
-     * 获取申诉记录列表（带分页）
-     *
-     * @param appealQueryDTO 查询条件
-     * @return 分页结果
-     */
     public PageResultHelper<AppealRecord> getAppealList(AppealQueryDTO appealQueryDTO) {
-        Integer pageNum = appealQueryDTO.getPageNum();
-        Integer pageSize = appealQueryDTO.getPageSize();
-        if (pageNum == null || pageNum <= 0) {
-            pageNum = 1;  // 默认第一页
-        }
-        if (pageSize == null || pageSize <= 0) {
-            pageSize = Integer.MAX_VALUE;  // 如果没有分页参数，则查询所有记录
-        }
-        // 计算偏移量
-        int offset = (pageNum - 1) * pageSize;
-        // 执行查询
+        AppealQueryDTO query = appealQueryDTO != null ? appealQueryDTO : new AppealQueryDTO();
+        int pageNum = (query.getPageNum() == null || query.getPageNum() < 1)
+                ? 1
+                : Math.min(query.getPageNum(), MAX_PAGE_NUM);
+        int pageSize = (query.getPageSize() == null || query.getPageSize() < 1)
+                ? DEFAULT_PAGE_SIZE
+                : Math.min(query.getPageSize(), MAX_PAGE_SIZE);
+        long offset = (long) (pageNum - 1) * pageSize;
+
         List<AppealRecord> records = appealRecordMapper.selectAppealRecords(
-                appealQueryDTO.getAppealId(),
-                appealQueryDTO.getName(),
-                appealQueryDTO.getDepartment(),
-                appealQueryDTO.getTerm(),
-                appealQueryDTO.getStudentId(),
-                appealQueryDTO.getStatus(),
-                appealQueryDTO.getOperator(),
+                query.getAppealId(),
+                query.getName(),
+                query.getDepartment(),
+                query.getTerm(),
+                query.getStudentId(),
+                query.getStatus(),
+                query.getOperator(),
                 pageSize,
                 offset
         );
         long total = appealRecordMapper.countAppealRecords(
-                appealQueryDTO.getAppealId(),
-                appealQueryDTO.getName(),
-                appealQueryDTO.getDepartment(),
-                appealQueryDTO.getTerm(),
-                appealQueryDTO.getStudentId(),
-                appealQueryDTO.getStatus(),
-                appealQueryDTO.getOperator()
+                query.getAppealId(),
+                query.getName(),
+                query.getDepartment(),
+                query.getTerm(),
+                query.getStudentId(),
+                query.getStatus(),
+                query.getOperator()
         );
-        return new PageResultHelper<>(
-                records,
-                total,
-                pageNum,
-                pageSize
-        );
+        return new PageResultHelper<>(records, total, pageNum, pageSize);
     }
 
     @Transactional
     public String dealAppeal(AppealDealDTO appealDealDTO) {
-        // 查询当前申诉记录
-        AppealRecord record = appealRecordMapper.selectById(appealDealDTO.getDealAppealId());
+        long operatorId = AdminAuthContext.requireCurrentUserId();
+
+        AppealRecord record = appealRecordMapper.lockById(appealDealDTO.getDealAppealId());
         if (record == null) {
-            throw new IllegalArgumentException("未找到对应的申诉记录");
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "未找到对应的申诉记录");
         }
-        // 获取处理人信息
+        if (record.getStatus() != 0) {
+            throw new ServiceException(CExceptionEnum.APPEAL_ALREADY_DEALT);
+        }
+        if (record.getAppealUser() == null || record.getAppealUser().getId() == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST);
+        }
+
         User operator = new User();
-        operator.setId(appealDealDTO.getOperatorId());
-        // 更新记录
-        record.setOperator(operator); // 处理人对象，只传 ID 即可
-        record.setDealTime(System.currentTimeMillis()); // 处理时间
-        record.setRealAddTime(appealDealDTO.getRealAddTime());
-        // 执行增加时长
-        if (appealDealDTO.getResult()) {
-            record.setStatus(1); // 设置处理状态（如1=通过，2=驳回）
-            userService.modifyTime(
-                    "add",
-                    record.getAppealUser().getId(),
-                    appealDealDTO.getRealAddTime(),
-                    systemInfo.getPassword(),
-                    null
-            );
+        operator.setId(operatorId);
+        record.setOperator(operator);
+        record.setDealTime(System.currentTimeMillis());
+
+        boolean approved = Boolean.TRUE.equals(appealDealDTO.getResult());
+        String addTime = null;
+        if (approved) {
+            if (!systemInfo.getTerm().equals(record.getTerm())) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不能将其他学期的申诉时长计入本学期");
+            }
+            addTime = (appealDealDTO.getRealAddTime() == null || appealDealDTO.getRealAddTime().isBlank())
+                    ? record.getRequireAddTime()
+                    : appealDealDTO.getRealAddTime().trim();
+            UserService.parseAndValidateHours(addTime, false);
+            addTime = addTime.trim();
+            record.setStatus(1);
+            record.setRealAddTime(addTime);
+            record.setFailedReason(null);
         } else {
             record.setStatus(2);
             record.setFailedReason(appealDealDTO.getFailedReason());
+            record.setRealAddTime(null);
         }
-        appealRecordMapper.updateById(record); // 更新数据库
-        sendMailRemindAppealer(record.getAppealUser().getId());
+
+        int updated = appealRecordMapper.dealAppealIfPending(record);
+        if (updated == 0) {
+            throw new ServiceException(CExceptionEnum.APPEAL_ALREADY_DEALT);
+        }
+
+        Long appealUserId = record.getAppealUser().getId();
+        if (approved) {
+            userService.modifyTimeInternal("add", appealUserId, addTime, null, operatorId);
+        }
+
+        runAfterCommit(() -> sendMailRemindAppealer(appealUserId));
         return "处理成功";
     }
 
     public void sendMailRemindAppealer(long studentId) {
         try {
-            threadPoolTaskExecutor.execute(new EmailThread(mailService, studentId, "RemindAppealer.html", "[科协事务]: 你的申诉已被处理", null));
+            threadPoolTaskExecutor.execute(
+                    new EmailThread(mailService, studentId, "RemindAppealer.html", "[科协事务]: 你的申诉已被处理", null)
+            );
             log.info("<System><{}>已发送提醒成功", studentId);
         } catch (Exception e) {
-            log.error("<System><{}>事务提醒发生了一些错误", studentId);
+            log.error("<System><{}>事务提醒发生了一些错误", studentId, e);
         }
     }
 
-    /**
-     * 取得对应部门编号
-     *
-     * @param dept 部门名称
-     * @return 部门编号，2是软件部，3是多媒体部，4是硬件部，5是安全部，1是主席团除三大部长外成员
-     */
     int mapDepartment(String dept) {
-        switch (dept) {
-            case "软件部":
-                return 2;
-            case "多媒体部":
-                return 3;
-            case "硬件部":
-                return 4;
-            case "安全部":
-                return 5;
-            default:
-                return 1;
+        if (dept == null) {
+            return 1;
+        }
+        return switch (dept) {
+            case "软件部" -> 2;
+            case "多媒体部" -> 3;
+            case "硬件部" -> 4;
+            case "安全部" -> 5;
+            default -> 1;
+        };
+    }
+
+    private void runAfterCommit(Runnable task) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    executeAfterCommitSafely(task);
+                }
+            });
+        } else {
+            executeAfterCommitSafely(task);
         }
     }
 
+    private void executeAfterCommitSafely(Runnable task) {
+        try {
+            task.run();
+        } catch (Exception e) {
+            log.error("事务提交后异步任务执行失败", e);
+        }
+    }
 }
