@@ -1,108 +1,213 @@
 package org.sanyuankexie.attendance.mapper;
 
-import org.apache.ibatis.annotations.*;
+import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 import org.sanyuankexie.attendance.common.DTO.RankDTO;
 import org.sanyuankexie.attendance.model.AttendanceRank;
 import org.sanyuankexie.attendance.model.RankExport;
 import org.sanyuankexie.attendance.model.TermRankExport;
 
-import java.util.HashMap;
 import java.util.List;
 
 @Mapper
 public interface AttendanceRankMapper {
-    @Insert("INSERT INTO attendance_rank " +
-            "( user_id, week, total_time,term) " +
-            "VALUES( #{userId}, #{week}, #{totalTime},#{term})")
+
+    @Insert("""
+            INSERT INTO attendance_rank (user_id, week, total_time, term)
+            VALUES (#{userId}, #{week}, #{totalTime}, #{term})
+            """)
+    @Options(useGeneratedKeys = true, keyProperty = "id")
     void insert(AttendanceRank rank);
 
-    @Update("UPDATE attendance_rank SET " +
-            "total_time=#{totalTime} " +
-            "WHERE id=#{id}")
+    @Update("""
+            UPDATE attendance_rank
+            SET total_time = #{totalTime}
+            WHERE id = #{id}
+            """)
     void updateById(AttendanceRank rank);
 
-    @Select("SELECT * FROM attendance_rank " +
-            "WHERE user_id=#{userId} AND week=#{week} and term=#{term}")
-    AttendanceRank selectByUserIdAndWeek(@Param("userId") Long userId, @Param("week") int week,@Param("term") String term);
+    @Select("""
+            SELECT * FROM attendance_rank
+            WHERE user_id = #{userId} AND week = #{week} AND term = #{term}
+            """)
+    AttendanceRank selectByUserIdAndWeek(
+            @Param("userId") Long userId,
+            @Param("week") int week,
+            @Param("term") String term
+    );
 
-    @Select("SELECT " +
-            "r.user_id, r.total_time, r.week, " +
-            "u.name user_name, u.dept user_dept, u.location user_location " +
-            "FROM attendance_rank r " +
-            "LEFT JOIN user u ON u.id=r.user_id " +
-            "WHERE week=#{week} and term=#{term} and u.grade=#{grade}  " +
-            "ORDER BY r.total_time DESC " +
-            "LIMIT 0, 10")
-    List<RankDTO> getTopFive(@Param("week") int week, @Param("term") String term,@Param("grade") int grade);
+    @Select("""
+            SELECT * FROM attendance_rank
+            WHERE user_id = #{userId} AND week = #{week} AND term = #{term}
+            FOR UPDATE
+            """)
+    AttendanceRank lockByUserIdAndWeek(
+            @Param("userId") Long userId,
+            @Param("week") int week,
+            @Param("term") String term
+    );
 
-    @Select("SELECT " +
-            "r.user_id, r.total_time, r.week, " +
-            "u.name user_name, u.dept user_dept, u.location user_location " +
-            "FROM attendance_rank r " +
-            "LEFT JOIN user u ON u.id=r.user_id " +
-            "WHERE week=#{week} and term=#{term} and u.grade<#{grade} " +
-            "ORDER BY r.total_time DESC " +
-            "LIMIT 0, 10")
-    List<RankDTO> getTopOldFive(@Param("week") int week,@Param("term") String term,@Param("grade") int grade);
+    @Select("""
+            SELECT r.user_id, r.total_time, r.week,
+                   u.name AS user_name, u.dept AS user_dept, u.location AS user_location
+            FROM attendance_rank r
+            LEFT JOIN `user` u ON u.id = r.user_id
+            WHERE r.week = #{week} AND r.term = #{term} AND u.grade = #{grade}
+            ORDER BY r.total_time DESC, r.user_id ASC
+            LIMIT 10
+            """)
+    List<RankDTO> getTopFive(
+            @Param("week") int week,
+            @Param("term") String term,
+            @Param("grade") int grade
+    );
 
+    @Select("""
+            SELECT r.user_id, r.total_time, r.week,
+                   u.name AS user_name, u.dept AS user_dept, u.location AS user_location
+            FROM attendance_rank r
+            LEFT JOIN `user` u ON u.id = r.user_id
+            WHERE r.week = #{week} AND r.term = #{term} AND u.grade < #{grade}
+            ORDER BY r.total_time DESC, r.user_id ASC
+            LIMIT 10
+            """)
+    List<RankDTO> getTopOldFive(
+            @Param("week") int week,
+            @Param("term") String term,
+            @Param("grade") int grade
+    );
 
+    @Select("""
+            SELECT r.user_id, r.total_time, r.week,
+                   u.name AS user_name, u.dept AS user_dept, u.location AS user_location
+            FROM attendance_rank r
+            LEFT JOIN `user` u ON u.id = r.user_id
+            WHERE r.week = #{week} AND r.term = #{term}
+            ORDER BY r.total_time DESC, r.user_id ASC
+            """)
+    List<RankDTO> getAll(@Param("week") int week, @Param("term") String term);
 
-    @Select("SELECT " +
-            "r.user_id, r.total_time, r.week, " +
-            "u.name user_name, u.dept user_dept, u.location user_location " +
-            "FROM attendance_rank r " +
-            "LEFT JOIN user u ON u.id=r.user_id " +
-            "WHERE week=#{week} " +
-            "ORDER BY r.total_time DESC ")
-    List<RankDTO> getAll(@Param("week") int week);
+    @Insert("""
+            INSERT INTO attendance_rank (user_id, week, total_time, term)
+            VALUES (#{userId}, #{week}, #{delta}, #{term})
+            ON DUPLICATE KEY UPDATE total_time = total_time + #{delta}
+            """)
+    int upsertAdd(
+            @Param("userId") Long userId,
+            @Param("week") Integer week,
+            @Param("delta") Long delta,
+            @Param("term") String term
+    );
 
-    @Select("UPDATE attendance_rank SET total_time=total_time+#{time} WHERE user_id=#{userId} and week=#{week}")
-    RankDTO add(@Param("userId") Long userId,
-                @Param("week") Integer week,
-                @Param("time") Long time);
-    @Select("UPDATE attendance_rank SET total_time=total_time-#{time} WHERE user_id=#{userId} and week=#{week}")
-    RankDTO sub(@Param("userId") Long userId,
-                @Param("week") Integer week,
-                @Param("time") Long time);
-    @Select("UPDATE attendance_rank SET total_time=#{time} WHERE user_id=#{userId} and week=#{week}")
-    RankDTO set(@Param("userId") Long userId,
-                @Param("week") Integer week,
-                @Param("time") Long time);
+    @Update("""
+            UPDATE attendance_rank
+            SET total_time = total_time + #{time}
+            WHERE user_id = #{userId} AND week = #{week} AND term = #{term}
+            """)
+    int add(
+            @Param("userId") Long userId,
+            @Param("week") Integer week,
+            @Param("term") String term,
+            @Param("time") Long time
+    );
 
-    @Select("SELECT id ,name ,dept, round(total_time/1000/60/60,2) as total_time,week from user as u" +
-            " left JOIN (SELECT user_id,term,total_time,week FROM attendance_rank where week=#{week} and term=#{term}) as r on r.user_id=u.id where  u.grade=#{grade} " +
-            "ORDER BY total_time DESC")
-    List<RankExport> getNewWeekRank(@Param("term") String term, @Param("week") String week, @Param("grade")int grade);
+    @Update("""
+            UPDATE attendance_rank
+            SET total_time = CASE WHEN total_time > #{time} THEN total_time - #{time} ELSE 0 END
+            WHERE user_id = #{userId} AND week = #{week} AND term = #{term}
+            """)
+    int sub(
+            @Param("userId") Long userId,
+            @Param("week") Integer week,
+            @Param("term") String term,
+            @Param("time") Long time
+    );
 
-    @Select("SELECT u.id, u.name, u.dept, " +
-            "ROUND(SUM(r.total_time) / 1000 / 60 / 60, 2) AS total_time, " +  // 总时间
-            "COUNT(DISTINCT r.week) AS total_weeks, " +  // 统计week数量
-            "ROUND(SUM(r.total_time) / COUNT(DISTINCT r.week) / 1000 / 60 / 60, 2) AS avg_time_per_week, " +  // 计算每周平均时间
-            "ROUND(MAX(r.total_time) / 1000 / 60 / 60, 2) AS max_time_per_week, " +  // 每周最大时间
-            "ROUND(MIN(r.total_time) / 1000 / 60 / 60, 2) AS min_time_per_week, " +  // 每周最小时间
-            "r.week " +
-            "FROM user AS u " +
-            "LEFT JOIN attendance_rank AS r ON r.user_id = u.id " +
-            "WHERE r.term = #{term} AND u.grade = #{grade} " +  // 查询指定学期和年级
-            "AND r.week BETWEEN #{startWeek} AND #{endWeek} " +  // 加入起始周和结束周
-            "GROUP BY u.id, u.name, u.dept " +  // 按用户分组
-            "ORDER BY total_time DESC")
+    @Update("""
+            UPDATE attendance_rank
+            SET total_time = #{time}
+            WHERE user_id = #{userId} AND week = #{week} AND term = #{term}
+            """)
+    int set(
+            @Param("userId") Long userId,
+            @Param("week") Integer week,
+            @Param("term") String term,
+            @Param("time") Long time
+    );
+
+    @Select("""
+            SELECT u.id, u.name, u.dept,
+                   ROUND(COALESCE(r.total_time, 0) / 1000.0 / 60.0 / 60.0, 2) AS total_time,
+                   #{week} AS week
+            FROM `user` AS u
+            LEFT JOIN attendance_rank AS r
+                   ON r.user_id = u.id AND r.week = #{week} AND r.term = #{term}
+            WHERE u.grade = #{grade}
+            ORDER BY COALESCE(r.total_time, 0) DESC, u.id ASC
+            """)
+    List<RankExport> getNewWeekRank(
+            @Param("term") String term,
+            @Param("week") int week,
+            @Param("grade") int grade
+    );
+
+    @Select("""
+            SELECT u.id, u.name, u.dept,
+                   ROUND(COALESCE(SUM(r.total_time), 0) / 1000.0 / 60.0 / 60.0, 2) AS total_time,
+                   COUNT(DISTINCT r.week) AS total_weeks,
+                   CASE WHEN COUNT(DISTINCT r.week) = 0 THEN 0
+                        ELSE ROUND(SUM(r.total_time) * 1.0 / COUNT(DISTINCT r.week) / 1000.0 / 60.0 / 60.0, 2)
+                   END AS avg_time_per_week,
+                   ROUND(COALESCE(MAX(r.total_time), 0) / 1000.0 / 60.0 / 60.0, 2) AS max_time_per_week,
+                   ROUND(COALESCE(MIN(r.total_time), 0) / 1000.0 / 60.0 / 60.0, 2) AS min_time_per_week
+            FROM `user` AS u
+            LEFT JOIN attendance_rank AS r
+                   ON r.user_id = u.id
+                  AND r.term = #{term}
+                  AND r.week BETWEEN #{startWeek} AND #{endWeek}
+            WHERE u.grade = #{grade}
+            GROUP BY u.id, u.name, u.dept
+            ORDER BY COALESCE(SUM(r.total_time), 0) DESC, u.id ASC
+            """)
     List<TermRankExport> getTermRankWithWeeklyStats(
             @Param("term") String term,
             @Param("grade") int grade,
             @Param("startWeek") int startWeek,
-            @Param("endWeek") int endWeek);
+            @Param("endWeek") int endWeek
+    );
 
-    @Select("SELECT id ,name ,dept, round(total_time/1000/60/60,2) as total_time,week from user as u" +
-            " left JOIN (SELECT user_id,term,total_time,week FROM attendance_rank where week=#{week} and term=#{term}) as r on r.user_id=u.id where  u.grade<#{grade} " +
-            "ORDER BY total_time DESC")
-    List<RankExport> getOldWeekRank(@Param("term") String term, @Param("week") String week,@Param("grade")int grade);
+    @Select("""
+            SELECT u.id, u.name, u.dept,
+                   ROUND(COALESCE(r.total_time, 0) / 1000.0 / 60.0 / 60.0, 2) AS total_time,
+                   #{week} AS week
+            FROM `user` AS u
+            LEFT JOIN attendance_rank AS r
+                   ON r.user_id = u.id AND r.week = #{week} AND r.term = #{term}
+            WHERE u.grade < #{grade}
+            ORDER BY COALESCE(r.total_time, 0) DESC, u.id ASC
+            """)
+    List<RankExport> getOldWeekRank(
+            @Param("term") String term,
+            @Param("week") int week,
+            @Param("grade") int grade
+    );
 
-
-
-    //新生学期总时常
-    @Select("SELECT id ,name ,dept, round(sum(total_time)/1000/60,2) as total_time from user as u" +
-            " left JOIN (SELECT user_id,term,total_time FROM attendance_rank where term=#{term}) as r on r.user_id=u.id where  u.grade=#{grade} " +
-            "  group by id ORDER BY total_time DESC")
-    List<RankExport> getAllNewWeekRanMine(@Param("term") String term, @Param("grade")int grade);
+    @Select("""
+            SELECT u.id, u.name, u.dept,
+                   ROUND(COALESCE(SUM(r.total_time), 0) / 1000.0 / 60.0 / 60.0, 2) AS total_time
+            FROM `user` AS u
+            LEFT JOIN attendance_rank AS r
+                   ON r.user_id = u.id AND r.term = #{term}
+            WHERE u.grade = #{grade}
+            GROUP BY u.id, u.name, u.dept
+            ORDER BY COALESCE(SUM(r.total_time), 0) DESC, u.id ASC
+            """)
+    List<RankExport> getAllNewWeekRanMine(
+            @Param("term") String term,
+            @Param("grade") int grade
+    );
 }
