@@ -9,6 +9,32 @@
 docker run --detach --name mariadb -p 3306:3306 --env MARIADB_ROOT_PASSWORD=123456  mariadb:latest 
 ```
 
+### 数据库初始化和旧库升级
+
+签到和调整时长依赖 `attendance_rank` 的完整联合唯一索引。服务启动时只读检查索引，缺失或存在冲突时会停止启动。
+
+- **空库**：创建数据库并配置 `DB_URL`、数据库账号和密码。首次启动设置环境变量 `FLYWAY_ENABLED=true`，由 Flyway 执行 `V1__init_schema.sql`。已经由 Flyway 管理的库可继续启用迁移。
+- **已有数据且未接入 Flyway 的旧库**：显式设置 `FLYWAY_ENABLED=false`（dev 配置默认开启），避免直接套用建库脚本。停写并备份后，在实际业务库执行以下检查。
+
+```sql
+SHOW INDEX FROM attendance_rank;
+
+SELECT user_id, week, term, COUNT(*) AS row_count
+FROM attendance_rank
+GROUP BY user_id, week, term
+HAVING COUNT(*) > 1;
+```
+
+若查询返回重复记录，先依据考勤流水核账并人工处理，再次检查直到没有重复。不要直接求和或删除重复行。
+
+若尚无仅包含 `user_id`、`week`、`term` 三个完整字段的唯一索引（列顺序、索引名不限），执行以下 SQL。
+
+```sql
+CREATE UNIQUE INDEX uk_rank_user_week_term ON attendance_rank (user_id, week, term);
+```
+
+再次执行 `SHOW INDEX FROM attendance_rank`，确认三列属于同一索引、`Non_unique = 0` 且 `Sub_part` 均为 NULL。若另有仅按 `(user_id, week)` 等字段唯一的旧约束，它可能使不同学期共用同一行。由数据库维护者确认依赖关系并替换冲突约束后再恢复服务。保留 `id` 主键。
+
 ### 编译命令： 
 ```shell
 ./gradlew bootJar
