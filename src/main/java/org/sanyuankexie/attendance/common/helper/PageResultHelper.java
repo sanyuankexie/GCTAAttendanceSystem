@@ -1,9 +1,6 @@
 package org.sanyuankexie.attendance.common.helper;
 
 import lombok.Data;
-import lombok.Getter;
-import org.apache.poi.ss.formula.functions.T;
-import org.sanyuankexie.attendance.model.AppealRecord;
 
 import java.util.List;
 
@@ -20,5 +17,4 @@ public class PageResultHelper<T> {
         this.currentPage = currentPage;
         this.pageSize = pageSize;
     }
-
 }
