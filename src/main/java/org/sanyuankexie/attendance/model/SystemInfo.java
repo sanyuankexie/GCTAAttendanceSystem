@@ -1,6 +1,5 @@
 package org.sanyuankexie.attendance.model;
 
-
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
@@ -10,10 +9,12 @@ import org.springframework.stereotype.Component;
 @Data
 public class SystemInfo {
 
-    String week;
-    String term;
-    int grade;
-    String password;
-    Long mailTarget;
-
+    private String week;
+    private String term;
+    private int grade;
+    private String password;
+    private Long mailTarget;
+    private String jwtSecret;
+    private String mailSender = "official@kexie.space";
+    private String minioPublicUrl;
 }

@@ -8,8 +8,8 @@ import org.springframework.stereotype.Component;
 @Component
 @Data
 public class MinioConfig {
-    String endPoint;
-    String accessKey;
-    String secretKey;
-    String bucketName;
+    private String endPoint;
+    private String accessKey;
+    private String secretKey;
+    private String bucketName;
 }
