@@ -1,13 +1,13 @@
 package org.sanyuankexie.attendance.thread;
 
 import lombok.AllArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.sanyuankexie.attendance.model.AttachmentData;
 import org.sanyuankexie.attendance.service.MailService;
 
-import java.io.ByteArrayOutputStream;
-
 @AllArgsConstructor
-public class EmailThread implements Runnable{
+@Slf4j
+public class EmailThread implements Runnable {
     private MailService mailService;
     private Long userId;
     private String mailTemplateName;
@@ -16,6 +16,10 @@ public class EmailThread implements Runnable{
 
     @Override
     public void run() {
-        mailService.sendMailByUserId(userId, mailTemplateName, titleName, attachmentData);
+        try {
+            mailService.sendMailByUserId(userId, mailTemplateName, titleName, attachmentData);
+        } catch (Exception e) {
+            log.error("Failed to send email template={} to userId={}", mailTemplateName, userId, e);
+        }
     }
 }

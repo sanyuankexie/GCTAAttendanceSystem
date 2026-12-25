@@ -1,100 +1,97 @@
 package org.sanyuankexie.attendance.service;
 
-
+import jakarta.mail.MessagingException;
+import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.util.ByteArrayDataSource;
 import lombok.extern.slf4j.Slf4j;
+import org.sanyuankexie.attendance.mapper.UserMapper;
 import org.sanyuankexie.attendance.model.AttachmentData;
+import org.sanyuankexie.attendance.model.SystemInfo;
 import org.sanyuankexie.attendance.model.User;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
 import org.thymeleaf.TemplateEngine;
 import org.thymeleaf.context.Context;
 
-import javax.annotation.Resource;
-import javax.mail.MessagingException;
-import javax.mail.internet.MimeMessage;
-import javax.mail.util.ByteArrayDataSource;
-import java.net.URLEncoder;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.TimeZone;
-import java.util.regex.Matcher;
+import java.io.UnsupportedEncodingException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.regex.Pattern;
 
 @Service
 @Slf4j
 public class MailService {
-//    Logger logger = LogFactory.getLogger(this);
 
-    private final UserService userService;
-
-    private final TemplateEngine templateEngine;
+    private static final String DEFAULT_MAIL_SENDER = "official@kexie.space";
+    private static final Pattern EMAIL_PATTERN =
+            Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+    private static final DateTimeFormatter DATE_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.of("Asia/Shanghai"));
 
     private final JavaMailSender javaMailSender;
+    private final UserMapper userMapper;
+    private final TemplateEngine templateEngine;
+    private final SystemInfo systemInfo;
 
-    public MailService(JavaMailSender javaMailSender, UserService userService, TemplateEngine templateEngine) {
+    public MailService(
+            JavaMailSender javaMailSender,
+            UserMapper userMapper,
+            TemplateEngine templateEngine,
+            SystemInfo systemInfo
+    ) {
         this.javaMailSender = javaMailSender;
-        this.userService = userService;
+        this.userMapper = userMapper;
         this.templateEngine = templateEngine;
+        this.systemInfo = systemInfo;
     }
 
-
     public void sendMailByUserId(Long userId, String mailTemplateName, String title, AttachmentData attachmentData) {
+        if (userId == null) {
+            return;
+        }
+        User user = userMapper.selectByUserId(userId);
+        if (user == null || user.getEmail() == null || user.getEmail().isBlank()) {
+            return;
+        }
+
+        String toMail = user.getEmail().trim();
+        if (!EMAIL_PATTERN.matcher(toMail).matches()) {
+            log.warn("用户<{}>邮箱格式无效，跳过发送邮件", userId);
+            return;
+        }
 
         Context context = new Context();
+        context.setVariable("userId", user.getId());
+        context.setVariable("userName", user.getName());
+        context.setVariable("nowDate", DATE_FORMATTER.format(Instant.now()));
 
+        String sender = (systemInfo.getMailSender() != null && !systemInfo.getMailSender().isBlank())
+                ? systemInfo.getMailSender().trim()
+                : DEFAULT_MAIL_SENDER;
 
-        User user = userService.getUserByUserId(userId);
-        if (user.getEmail() == null || user.getEmail().isEmpty()) {
-            return;
-        }
-        //这里是搜索用户信息然后替换的
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd");
-        sdf.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
-
-        context.setVariable("userId", user.getId()); //学号
-        context.setVariable("userName", user.getName()); // 姓名
-        context.setVariable("nowDate", sdf.format(new Date()));
-
-
-
-
-        String toMail = user.getEmail();
-
-        // 邮箱验证规则
-        String regEx = "^[a-zA-Z0-9_-]+@[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)+$";
-        // 编译正则表达式
-        Pattern pattern = Pattern.compile(regEx);
-        // 忽略大小写的写法
-        // Pattern pat = Pattern.compile(regEx, Pattern.CASE_INSENSITIVE);
-        Matcher matcher = pattern.matcher(toMail);
-        // 字符串是否与正则表达式相匹配
-        boolean rs = matcher.matches();
-        if (!rs) {
-            return;
-        }
-
-        //下面是发送信息
         try {
             MimeMessage mimeMessage = javaMailSender.createMimeMessage();
             MimeMessageHelper messageHelper = new MimeMessageHelper(mimeMessage, true, "UTF-8");
-            messageHelper.setFrom("科协官方" + "<official@kexie.space>"); // 这里换成科协的邮箱
-            messageHelper.setTo(user.getEmail());
+            messageHelper.setFrom(sender, "科协官方");
+            messageHelper.setTo(toMail);
             messageHelper.setSubject(title);
 
             String mailContent = templateEngine.process(mailTemplateName, context);
             messageHelper.setText(mailContent, true);
-            // 添加附件（如果有）
-            if (attachmentData != null) {
-                messageHelper.addAttachment(attachmentData.getFilename(), new ByteArrayDataSource(attachmentData.getStream().toByteArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+            if (attachmentData != null && attachmentData.getStream() != null) {
+                messageHelper.addAttachment(
+                        attachmentData.getFilename(),
+                        new ByteArrayDataSource(
+                                attachmentData.getStream().toByteArray(),
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        )
+                );
             }
             javaMailSender.send(messageHelper.getMimeMessage());
-        } catch (MessagingException e) {
-            log.error("发送<{}>的邮件失败",userId);
+        } catch (MessagingException | UnsupportedEncodingException e) {
+            log.error("发送<{}>的邮件失败", userId, e);
         }
     }
 }
-
-

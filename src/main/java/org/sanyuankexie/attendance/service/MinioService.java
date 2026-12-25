@@ -1,174 +1,270 @@
 package org.sanyuankexie.attendance.service;
 
-import io.minio.*;
-import io.minio.http.Method;
-import org.apache.http.ssl.SSLContextBuilder;
+import io.minio.BucketExistsArgs;
+import io.minio.MakeBucketArgs;
+import io.minio.MinioClient;
+import io.minio.PutObjectArgs;
+import io.minio.RemoveObjectArgs;
+import io.minio.StatObjectArgs;
+import lombok.extern.slf4j.Slf4j;
+import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
+import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.model.MinioConfig;
+import org.sanyuankexie.attendance.model.SystemInfo;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
-import javax.annotation.PostConstruct;
-import javax.annotation.Resource;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.net.http.HttpClient;
+import java.io.PushbackInputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.Locale;
+import java.util.UUID;
 
+@Slf4j
 @Service
 public class MinioService {
 
-    private final MinioClient minioClient;
-    @Resource
-    private MinioConfig minioConfig;
-    private final String defaultBucketName;
-    private static final int MAXSIZE = 5242880;
+    private static final String DEFAULT_PUBLIC_URL = "https://api.kexie.space/data/";
+    private static final int MAXSIZE = 5 * 1024 * 1024;
+    private static final byte[] JPEG_MAGIC = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF};
+    private static final byte[] PNG_MAGIC = new byte[]{
+            (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    };
     public static final String MIME_JPEG = "image/jpeg";
     public static final String MIME_PNG = "image/png";
 
-    public MinioService(MinioConfig minioConfig) throws Exception {
-        this.minioConfig = minioConfig;
-        this.minioClient = MinioClient.builder()
-                .endpoint(this.minioConfig.getEndPoint())
-                .credentials(this.minioConfig.getAccessKey(), this.minioConfig.getSecretKey())
-                .build();
-        this.defaultBucketName = this.minioConfig.getBucketName();
-        try {
-            initializeBucket();
-        } catch (Exception e) {
-            System.err.println("Minio 初始化失败: " + e.getMessage());
+    private final MinioClient minioClient;
+    private final String defaultBucketName;
+    private final String publicBaseUrl;
+
+    public MinioService(MinioConfig minioConfig, SystemInfo systemInfo) {
+        this.defaultBucketName = minioConfig.getBucketName();
+        String configuredUrl = systemInfo.getMinioPublicUrl();
+        String baseUrl = (configuredUrl != null && !configuredUrl.isBlank())
+                ? configuredUrl.trim()
+                : DEFAULT_PUBLIC_URL;
+        this.publicBaseUrl = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
+
+        MinioClient client = null;
+        if (minioConfig.getEndPoint() != null && !minioConfig.getEndPoint().isBlank()) {
+            try {
+                client = MinioClient.builder()
+                        .endpoint(minioConfig.getEndPoint())
+                        .credentials(minioConfig.getAccessKey(), minioConfig.getSecretKey())
+                        .build();
+                initializeBucket(client, defaultBucketName);
+            } catch (Exception e) {
+                log.error("Minio 初始化失败", e);
+            }
+        } else {
+            log.warn("Minio endpoint 未配置，跳过客户端初始化");
         }
+        this.minioClient = client;
     }
 
-    // 初始化存储桶
-    private void initializeBucket() throws Exception {
-        boolean exists = minioClient.bucketExists(BucketExistsArgs.builder()
-                .bucket(defaultBucketName)
+    private void initializeBucket(MinioClient client, String bucketName) throws Exception {
+        if (bucketName == null || bucketName.isBlank()) {
+            return;
+        }
+        boolean exists = client.bucketExists(BucketExistsArgs.builder()
+                .bucket(bucketName)
                 .build());
         if (!exists) {
-            minioClient.makeBucket(MakeBucketArgs.builder()
-                    .bucket(defaultBucketName)
+            client.makeBucket(MakeBucketArgs.builder()
+                    .bucket(bucketName)
                     .build());
         }
     }
 
-    /**
-     * 上传图片
-     *
-     * @param objectName  对象名称
-     * @param stream      文件流
-     * @param contentType 文件类型（如：image/jpeg）
-     */
     public String upload(String objectName, InputStream stream, String contentType) throws Exception {
-        // 校验文件类型
+        return upload(objectName, stream, -1L, contentType);
+    }
+
+    public String upload(String objectName, InputStream stream, long size, String contentType) throws Exception {
+        if (minioClient == null) {
+            throw new ServiceException(CExceptionEnum.SERVER_INTERNAL_ERROR, "对象存储未初始化");
+        }
+        if (objectName == null || objectName.isBlank()
+                || objectName.contains("..") || objectName.contains("/") || objectName.contains("\\")) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "非法文件名");
+        }
         if (!isAllowedType(contentType)) {
-            throw new IllegalArgumentException("仅支持JPEG和PNG格式图片，当前类型：" + contentType);
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "仅支持JPEG和PNG格式图片，当前类型：" + contentType);
         }
-        // 验证文件扩展名
         if (!isValidExtension(objectName)) {
-            throw new IllegalArgumentException("文件扩展名必须为.jpg/.jpeg/.png");
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件扩展名必须为.jpg/.jpeg/.png");
         }
-        // 验证是否存在
+        if (!isExtensionMatchingType(objectName, contentType)) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件扩展名与图片类型不匹配");
+        }
+        if (size < 0 && stream != null) {
+            byte[] bytes = stream.readNBytes(MAXSIZE + 1);
+            size = bytes.length;
+            stream = new ByteArrayInputStream(bytes);
+        }
+        if (size > MAXSIZE) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件大小不能超过 5MB");
+        }
+        InputStream validatedStream = validateMagicBytes(stream, contentType);
         if (exists(objectName)) {
-            throw new IllegalAccessException("已存在相同图片");
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "已存在相同图片");
         }
-        ObjectWriteResponse response = minioClient.putObject(PutObjectArgs.builder()
+
+        PutObjectArgs.Builder argsBuilder = PutObjectArgs.builder()
                 .bucket(defaultBucketName)
                 .object(objectName)
-                .stream(stream, -1, MAXSIZE) // -1表示未知大小，5MB分块
-                .contentType(contentType)
-                .build());
-        return "https://api.kexie.space/data/" + defaultBucketName + "/" + objectName;
+                .contentType(contentType);
+        argsBuilder.stream(validatedStream, size, -1);
+        minioClient.putObject(argsBuilder.build());
+        return publicBaseUrl + defaultBucketName + "/" + objectName;
     }
 
-
-    @Transactional
     public List<String> uploadImages(MultipartFile[] files) throws Exception {
-        List<String> urls = new ArrayList<>();
-
-        for (MultipartFile file : files) {
-            String originalFilename = null;
-            try {
-                // 1. 校验基本参数
-                if (file.isEmpty()) {
-                    throw new IllegalArgumentException("上传文件不能为空");
-                }
-
-                // 2. 获取原始文件名并生成唯一标识
-                originalFilename = file.getOriginalFilename();
-                if (originalFilename == null || originalFilename.isEmpty()) {
-                    throw new IllegalArgumentException("文件名不能为空");
-                }
-
-                String expire = Long.toString(System.currentTimeMillis());
-                String objectName = expire + originalFilename;
-
-                // 3. 获取文件流和MIME类型
-                InputStream inputStream = file.getInputStream();
-                String contentType = file.getContentType();
-
-                // 4. 调用单文件上传方法
-                String url = this.upload(objectName, inputStream, contentType);
-                urls.add(url);
-
-                // 5. 关闭流（MultipartFile的流由Spring管理，通常无需手动关闭）
-            } catch (Exception e) {
-                // 可选：记录失败文件信息
-                throw new RuntimeException("文件 [" + originalFilename + "] 上传失败: " + e.getMessage());
-            }
+        if (files == null || files.length == 0) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "上传文件不能为空");
+        }
+        if (minioClient == null) {
+            throw new ServiceException(CExceptionEnum.SERVER_INTERNAL_ERROR, "对象存储未初始化");
         }
 
-        return urls;
+        List<PreparedUpload> prepared = new ArrayList<>(files.length);
+        for (MultipartFile file : files) {
+            if (file == null || file.isEmpty()) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "上传文件不能为空");
+            }
+            if (file.getSize() > MAXSIZE) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件大小不能超过 5MB");
+            }
+
+            String originalFilename = file.getOriginalFilename();
+            String ext = extractValidExtension(originalFilename);
+            String contentType = file.getContentType();
+            if (!isAllowedType(contentType)) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "仅支持JPEG和PNG格式图片，当前类型：" + contentType);
+            }
+            if (!isExtensionMatchingType(ext, contentType)) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件扩展名与图片类型不匹配");
+            }
+
+            try (InputStream inspectStream = file.getInputStream()) {
+                validateMagicBytes(inspectStream, contentType);
+            }
+
+            String objectName = UUID.randomUUID() + ext;
+            prepared.add(new PreparedUpload(file, objectName, contentType));
+        }
+
+        List<String> urls = new ArrayList<>(prepared.size());
+        List<String> uploadedObjects = new ArrayList<>(prepared.size());
+        try {
+            for (PreparedUpload item : prepared) {
+                try (InputStream inputStream = item.file().getInputStream()) {
+                    String url = this.upload(item.objectName(), inputStream, item.file().getSize(), item.contentType());
+                    uploadedObjects.add(item.objectName());
+                    urls.add(url);
+                }
+            }
+            return urls;
+        } catch (Exception e) {
+            for (String uploadedObject : uploadedObjects) {
+                try {
+                    delete(uploadedObject);
+                } catch (Exception cleanupEx) {
+                    log.warn("清理已上传的孤儿对象失败: objectName={}", uploadedObject, cleanupEx);
+                }
+            }
+            throw e;
+        }
     }
 
-    /**
-     * 校验MIME类型
-     */
+    private record PreparedUpload(MultipartFile file, String objectName, String contentType) {
+    }
+
+    private InputStream validateMagicBytes(InputStream stream, String contentType) throws IOException {
+        if (stream == null) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件内容不能为空");
+        }
+        byte[] expected = MIME_PNG.equalsIgnoreCase(contentType) ? PNG_MAGIC : JPEG_MAGIC;
+        PushbackInputStream pushback = new PushbackInputStream(stream, expected.length);
+        byte[] header = new byte[expected.length];
+        int totalRead = 0;
+        while (totalRead < expected.length) {
+            int n = pushback.read(header, totalRead, expected.length - totalRead);
+            if (n < 0) {
+                break;
+            }
+            totalRead += n;
+        }
+        if (totalRead < expected.length || !matchesMagic(header, expected)) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "图片文件内容与声明格式不符");
+        }
+        pushback.unread(header, 0, totalRead);
+        return pushback;
+    }
+
+    private boolean matchesMagic(byte[] actual, byte[] expected) {
+        for (int i = 0; i < expected.length; i++) {
+            if (actual[i] != expected[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isExtensionMatchingType(String nameOrExt, String contentType) {
+        String lowerName = nameOrExt.toLowerCase(Locale.ROOT);
+        if (MIME_PNG.equalsIgnoreCase(contentType)) {
+            return lowerName.endsWith(".png");
+        }
+        if (MIME_JPEG.equalsIgnoreCase(contentType)) {
+            return lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg");
+        }
+        return false;
+    }
+
+    private String extractValidExtension(String originalFilename) {
+        if (originalFilename == null || originalFilename.isBlank()) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件名不能为空");
+        }
+        int dotIndex = originalFilename.lastIndexOf('.');
+        if (dotIndex < 0 || dotIndex == originalFilename.length() - 1) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件扩展名必须为.jpg/.jpeg/.png");
+        }
+        String ext = originalFilename.substring(dotIndex).toLowerCase(Locale.ROOT);
+        if (!isValidExtension(ext)) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "文件扩展名必须为.jpg/.jpeg/.png");
+        }
+        return ext;
+    }
+
     private boolean isAllowedType(String contentType) {
-        return MIME_JPEG.equalsIgnoreCase(contentType) ||
-                MIME_PNG.equalsIgnoreCase(contentType);
+        return MIME_JPEG.equalsIgnoreCase(contentType) || MIME_PNG.equalsIgnoreCase(contentType);
     }
 
-    /**
-     * 校验文件扩展名
-     */
     private boolean isValidExtension(String objectName) {
-        String lowerName = objectName.toLowerCase();
-        return lowerName.endsWith(".jpg") ||
-                lowerName.endsWith(".jpeg") ||
-                lowerName.endsWith(".png");
+        String lowerName = objectName.toLowerCase(Locale.ROOT);
+        return lowerName.endsWith(".jpg")
+                || lowerName.endsWith(".jpeg")
+                || lowerName.endsWith(".png");
     }
 
-
-//    public String getUrl(String objectName) throws Exception {
-//        return minioClient.getPresignedObjectUrl(GetPresignedObjectUrlArgs.builder()
-//                .method(Method.GET)
-//                .bucket(defaultBucketName)
-//                .object(objectName)
-//                .expiry(7, TimeUnit.DAYS)
-//                .build());
-//    }
-
-    /**
-     * 删除图片
-     *
-     * @param objectName 对象名称
-     */
-    @Transactional
     public void delete(String objectName) throws Exception {
+        if (minioClient == null) {
+            throw new ServiceException(CExceptionEnum.SERVER_INTERNAL_ERROR, "对象存储未初始化");
+        }
         minioClient.removeObject(RemoveObjectArgs.builder()
                 .bucket(defaultBucketName)
                 .object(objectName)
                 .build());
     }
 
-    /**
-     * 检查图片是否存在
-     *
-     * @param objectName 对象名称
-     */
     public boolean exists(String objectName) {
+        if (minioClient == null) {
+            return false;
+        }
         try {
             minioClient.statObject(StatObjectArgs.builder()
                     .bucket(defaultBucketName)
