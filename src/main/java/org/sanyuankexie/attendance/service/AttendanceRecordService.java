@@ -7,112 +7,121 @@ import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
 import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.common.helper.TimeHelper;
 import org.sanyuankexie.attendance.mapper.AttendanceRecordMapper;
+import org.sanyuankexie.attendance.mapper.UserMapper;
 import org.sanyuankexie.attendance.model.AttendanceRecord;
 import org.sanyuankexie.attendance.model.SystemInfo;
 import org.sanyuankexie.attendance.model.User;
 import org.springframework.beans.BeanUtils;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import javax.annotation.Resource;
-import java.text.DecimalFormat;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.TimeZone;
 
 @Service
 public class AttendanceRecordService {
-    @Resource
-    private UserService userService;
 
-    @Resource
-    private AttendanceRecordMapper recordMapper;
+    private static final BigDecimal MILLIS_PER_HOUR = BigDecimal.valueOf(3_600_000L);
+    private static final DateTimeFormatter DATE_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Shanghai"));
 
-    @Value("${attendance.term}")
-    private String term;
-
+    private final UserMapper userMapper;
+    private final AttendanceRecordMapper recordMapper;
     private final TimeHelper timeHelper;
+    private final SystemInfo systemInfo;
 
-    public AttendanceRecordService(TimeHelper timeHelper, SystemInfo systemInfo) {
+    public AttendanceRecordService(
+            UserMapper userMapper,
+            AttendanceRecordMapper recordMapper,
+            TimeHelper timeHelper,
+            SystemInfo systemInfo
+    ) {
+        this.userMapper = userMapper;
+        this.recordMapper = recordMapper;
         this.timeHelper = timeHelper;
+        this.systemInfo = systemInfo;
     }
-
-    DecimalFormat dft = new DecimalFormat("0.00");
 
     public AttendanceRecord getOnlineRecordByUserId(Long userId) {
-        if (userService.getUserByUserId(userId) == null)
+        if (userMapper.selectByUserId(userId) == null) {
             throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        return recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus());
+        }
+        return recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus(), systemInfo.getTerm());
     }
 
-    //查询当前学期
-    public List<RecordDTO> selectRecordListByUserId(Long userId){
-
-
-        return selectRecordListByUserId(userId,this.term);
+    public List<RecordDTO> selectRecordListByUserId(Long userId) {
+        return selectRecordListByUserId(userId, systemInfo.getTerm());
     }
-    public List<RecordDTO> selectRecordListByUserId(Long userId,String term) {
-        if (userService.getUserByUserId(userId) == null)
+
+    public List<RecordDTO> selectRecordListByUserId(Long userId, String term) {
+        if (userMapper.selectByUserId(userId) == null) {
             throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
-        sdf.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
-        List<RecordDTO> recordDTOList = recordMapper.selectRecordListByUserId(userId,term);
-        recordDTOList.forEach(
-                it -> {
-                    UserStatusEnum status = it.getStatus();
-                    if (  status== UserStatusEnum.OFFLINE) {
-                        it.setAccumulatedTime(dft.format((Long.parseLong(String.valueOf(it.getEnd())) - Long.parseLong(String.valueOf(it.getStart()))) / 1000 * 1.0 / 3600));
-                    }else if (status==UserStatusEnum.SYSTEM_GIVEN){
-                        it.setAccumulatedTime(dft.format(  (long)it.getAccumulatedTime()/ 1000 * 1.0 / 3600));
-                    }
-                    if (it.getStart() != null) {
-                        it.setStart(sdf.format(new Date((long) it.getStart())));
-                    }
-                    if (it.getEnd() != null) {
-                        it.setEnd(sdf.format(new Date((long) it.getEnd())));
-                    }
+        }
+        List<RecordDTO> recordDTOList = recordMapper.selectRecordListByUserId(userId, term, systemInfo.getTerm());
+        for (RecordDTO item : recordDTOList) {
+            UserStatusEnum status = item.getStatus();
+            Long startMillis = toLong(item.getStart());
+            Long endMillis = toLong(item.getEnd());
+
+            if (status == UserStatusEnum.OFFLINE && startMillis != null && endMillis != null) {
+                item.setAccumulatedTime(formatHours(Math.max(0L, endMillis - startMillis)));
+            } else if (status == UserStatusEnum.SYSTEM_GIVEN || status == UserStatusEnum.SYSTEM_TAKEN) {
+                Long accumulated = toLong(item.getAccumulatedTime());
+                if (accumulated != null) {
+                    item.setAccumulatedTime(formatHours(accumulated));
                 }
-        );
+            }
+
+            if (startMillis != null) {
+                item.setStart(DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(startMillis)));
+            }
+            if (endMillis != null) {
+                item.setEnd(DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(endMillis)));
+            }
+        }
         return recordDTOList;
     }
 
     public RecordDTO getUserStatus(Long userId) {
-        User user = userService.getUserByUserId(userId);
-        if (user == null)
+        User user = userMapper.selectByUserId(userId);
+        if (user == null) {
             throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        AttendanceRecord record = recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus());
+        }
+        AttendanceRecord record = recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus(), systemInfo.getTerm());
         RecordDTO recordDTO = new RecordDTO();
         if (record != null) {
             BeanUtils.copyProperties(record, recordDTO);
+            recordDTO.setStatus(UserStatusEnum.getStatus(record.getStatus()));
             recordDTO.setUserName(user.getName());
-            return recordDTO;
         } else {
             recordDTO.setUserId(user.getId());
             recordDTO.setStatus(UserStatusEnum.OFFLINE);
             recordDTO.setUserName(user.getName());
-            return recordDTO;
         }
+        return recordDTO;
     }
 
     public UserStatusDTO isOnlineByUserId(Long userId) {
-        User user = userService.getUserByUserId(userId);
-        if (user == null)
+        User user = userMapper.selectByUserId(userId);
+        if (user == null) {
             throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        AttendanceRecord record = recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus());
+        }
+        AttendanceRecord record = recordMapper.selectByUserIdAndStatus(userId, UserStatusEnum.ONLINE.getStatus(), systemInfo.getTerm());
         UserStatusDTO userStatusDTO = new UserStatusDTO();
         if (record != null) {
             BeanUtils.copyProperties(record, userStatusDTO);
             userStatusDTO.setUserName(user.getName());
             userStatusDTO.setWeek(timeHelper.getNowWeek());
-            return userStatusDTO;
         } else {
             userStatusDTO.setUserId(user.getId());
             userStatusDTO.setStatus(UserStatusEnum.OFFLINE.getStatus());
             userStatusDTO.setUserName(user.getName());
             userStatusDTO.setWeek(timeHelper.getNowWeek());
-            return userStatusDTO;
         }
+        return userStatusDTO;
     }
 
     public void insert(AttendanceRecord record) {
@@ -123,7 +132,27 @@ public class AttendanceRecordService {
         recordMapper.updateById(record);
     }
 
-    public List<String> getTerm(Long userId){
+    public List<String> getTerm(Long userId) {
         return recordMapper.selectTerm(userId);
+    }
+
+    private String formatHours(long millis) {
+        return BigDecimal.valueOf(millis)
+                .divide(MILLIS_PER_HOUR, 2, RoundingMode.HALF_UP)
+                .toPlainString();
+    }
+
+    private Long toLong(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        try {
+            return Long.parseLong(value.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }

@@ -1,17 +1,19 @@
 package org.sanyuankexie.attendance.service;
 
-import com.alibaba.excel.EasyExcel;
-import com.alibaba.excel.read.listener.PageReadListener;
+import cn.idev.excel.FastExcel;
+import cn.idev.excel.context.AnalysisContext;
+import cn.idev.excel.read.listener.ReadListener;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.opencsv.CSVWriter;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.sanyuankexie.attendance.common.DTO.RankDTO;
-import org.sanyuankexie.attendance.common.DTO.RecordDTO;
 import org.sanyuankexie.attendance.common.DTO.UserStatusEnum;
 import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
 import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.common.helper.TimeHelper;
+import org.sanyuankexie.attendance.common.security.AdminAuthContext;
+import org.sanyuankexie.attendance.common.security.JwtTokenService;
 import org.sanyuankexie.attendance.mapper.AttendanceRankMapper;
 import org.sanyuankexie.attendance.mapper.AttendanceRecordMapper;
 import org.sanyuankexie.attendance.mapper.UserInsertMapper;
@@ -22,247 +24,391 @@ import org.sanyuankexie.attendance.model.SystemInfo;
 import org.sanyuankexie.attendance.model.User;
 import org.sanyuankexie.attendance.thread.EmailThread;
 import org.springframework.beans.BeanUtils;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.task.TaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
-import javax.annotation.Resource;
-import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 @Service
 @Slf4j
 public class UserService {
-    private static final ConcurrentHashMap<Long, Long> defenderMap = new ConcurrentHashMap<>();
 
-    @Resource
-    private ThreadPoolTaskExecutor threadPoolTaskExecutor;
+    private static final long DEFEND_WINDOW_MS = 15_000L;
+    private static final int DEFENDER_CLEANUP_THRESHOLD = 512;
+    private static final long MIN_STUDENT_ID = 1_000_000_000L;
+    private static final long MAX_STUDENT_ID = 9_999_999_999L;
+    private static final long SYSTEM_OPERATOR_ID = 5201314L;
+    private static final BigDecimal MILLIS_PER_HOUR = BigDecimal.valueOf(3_600_000L);
+    private static final BigDecimal MAX_HOURS_PER_WEEK = BigDecimal.valueOf(168);
+    private static final int MIN_WEEK = 1;
+    private static final int MAX_WEEK = 53;
+    private static final Pattern HOURS_PATTERN = Pattern.compile("^\\d{1,3}(\\.\\d{1,2})?$");
+    private static final Pattern EMAIL_PATTERN =
+            Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+    private static final Pattern GRADE_PATTERN = Pattern.compile("^\\d{1,4}$");
+    private static final Set<String> VALID_LOCATIONS = Set.of("5109", "5111", "5108");
+    private static final Set<String> VALID_DEPTS = Set.of("多媒体部", "软件部", "硬件部", "安全部", "老人");
+    private static final AtomicLong RECORD_ID_SEQ = new AtomicLong(0);
 
-    @Resource
-    private MailService mailService;
-
-    @Resource
-    private AttendanceRankMapper rankMapper;
-
-    @Resource
-    private AttendanceRankService rankService;
-
-    @Resource
-    private AttendanceRecordService recordService;
-
-    @Autowired
-    private AttendanceRecordMapper recordMapper;
-
-    @Resource
-    private UserMapper userMapper;
-
-    @Autowired
-    private ObjectMapper objectMapper;
-
-    @Autowired
-    private UserInsertMapper insertMapper;
+    private final ConcurrentHashMap<Long, Long> defenderMap = new ConcurrentHashMap<>();
+    private final Object[] userLocks = new Object[256];
 
     private final TimeHelper timeHelper;
     private final SystemInfo systemInfo;
+    private final ThreadPoolTaskExecutor threadPoolTaskExecutor;
+    private final MailService mailService;
+    private final AttendanceRankMapper rankMapper;
+    private final AttendanceRankService rankService;
+    private final AttendanceRecordService recordService;
+    private final AttendanceRecordMapper recordMapper;
+    private final UserMapper userMapper;
+    private final UserInsertMapper insertMapper;
+    private final JwtTokenService jwtTokenService;
+    private final TransactionTemplate transactionTemplate;
 
-    public UserService(TimeHelper timeHelper, SystemInfo systemInfo) {
+    public UserService(
+            TimeHelper timeHelper,
+            SystemInfo systemInfo,
+            ThreadPoolTaskExecutor threadPoolTaskExecutor,
+            MailService mailService,
+            AttendanceRankMapper rankMapper,
+            AttendanceRankService rankService,
+            AttendanceRecordService recordService,
+            AttendanceRecordMapper recordMapper,
+            UserMapper userMapper,
+            UserInsertMapper insertMapper,
+            JwtTokenService jwtTokenService,
+            TransactionTemplate transactionTemplate
+    ) {
         this.timeHelper = timeHelper;
         this.systemInfo = systemInfo;
+        this.threadPoolTaskExecutor = threadPoolTaskExecutor;
+        this.mailService = mailService;
+        this.rankMapper = rankMapper;
+        this.rankService = rankService;
+        this.recordService = recordService;
+        this.recordMapper = recordMapper;
+        this.userMapper = userMapper;
+        this.insertMapper = insertMapper;
+        this.jwtTokenService = jwtTokenService;
+        this.transactionTemplate = transactionTemplate;
+        for (int i = 0; i < userLocks.length; i++) {
+            userLocks[i] = new Object();
+        }
     }
 
-    @Transactional
     public RankDTO signIn(Long userId) {
-        Long now = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
         if (timeHelper.noAllSign(now)) {
             throw new ServiceException(CExceptionEnum.No_ALLOW_TIME, userId);
         }
         if (timeHelper.noStart(now)) {
             throw new ServiceException(CExceptionEnum.TERM_NO_START, userId);
         }
-        User user = getUserByUserId(userId);
-
-        if (user == null) throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
-        AttendanceRank rank = rankService.selectByUserIdAndWeek(userId, timeHelper.getNowWeek());
-
-        // Defender start
-        if (defenderMap.get(userId) == null) {
-            defenderMap.put(userId, System.currentTimeMillis());
-        } else {
-            if (now - defenderMap.get(userId) <= 1000 * 15) {
-                throw new ServiceException(CExceptionEnum.FREQUENT_OPERATION, userId);
-            }
-        }
-        defenderMap.put(userId, now);
-        // Defender end
-
-        // If first sign in
-        if (rank == null) {
-            rank = new AttendanceRank(
-                    null,
-                    userId,
-                    timeHelper.getNowWeek(),
-                    0L,
-                    systemInfo.getTerm()
-            );
-            rankService.insert(rank);
+        if (userId == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, (Long) null);
         }
 
-        // Judging if online
-        RankDTO rankDTO = new RankDTO();
-        if (onlineRecord == null) {
-            AttendanceRecord newRecord = new AttendanceRecord(
-                    System.currentTimeMillis() + "" + userId,
-                    userId,
-                    System.currentTimeMillis(),
-                    null,
-                    1,
-                    userId,
-                    systemInfo.getTerm(),
-                    null
-            );
-            recordService.insert(newRecord);
-        } else {
-            throw new ServiceException(CExceptionEnum.USER_ONLINE, userId);
+        synchronized (lockFor(userId)) {
+            return transactionTemplate.execute(txStatus -> {
+                User user = userMapper.lockByUserId(userId);
+                if (user == null) {
+                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
+                }
+
+                AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
+                if (onlineRecord != null) {
+                    throw new ServiceException(CExceptionEnum.USER_ONLINE, userId);
+                }
+
+                evictExpiredDefenders(now);
+                Long lastTime = defenderMap.get(userId);
+                if (lastTime != null && now - lastTime <= DEFEND_WINDOW_MS) {
+                    throw new ServiceException(CExceptionEnum.FREQUENT_OPERATION, userId);
+                }
+
+                int nowWeek = timeHelper.getNowWeek();
+                String term = systemInfo.getTerm();
+                rankMapper.upsertAdd(userId, nowWeek, 0L, term);
+                AttendanceRank rank = rankService.selectByUserIdAndWeek(userId, nowWeek);
+
+                AttendanceRecord newRecord = new AttendanceRecord(
+                        generateRecordId(now, userId),
+                        userId,
+                        now,
+                        null,
+                        UserStatusEnum.ONLINE.getStatus(),
+                        userId,
+                        term,
+                        null
+                );
+                recordService.insert(newRecord);
+                runAfterCommit(() -> defenderMap.put(userId, now));
+
+                RankDTO rankDTO = new RankDTO();
+                if (rank != null) {
+                    BeanUtils.copyProperties(rank, rankDTO);
+                }
+                rankDTO.setUserName(user.getName());
+                return rankDTO;
+            });
         }
-        BeanUtils.copyProperties(rank, rankDTO);
-        rankDTO.setUserName(user.getName());
-        return rankDTO;
     }
 
-    @Transactional
     public RankDTO signOut(Long userId) {
-        User user = getUserByUserId(userId);
-        if (user == null) throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-        AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
-        AttendanceRank rank = rankService.selectByUserIdAndWeek(userId, timeHelper.getNowWeek());
+        if (userId == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, (Long) null);
+        }
 
-        if (onlineRecord == null) {
-            throw new ServiceException(CExceptionEnum.USER_OFFLINE, userId);
-        } else {
-            onlineRecord.setStatus(0);
-            onlineRecord.setEnd(System.currentTimeMillis());
-            recordService.updateById(onlineRecord);
-            rank.setTotalTime(rank.getTotalTime() + onlineRecord.getEnd() - onlineRecord.getStart());
-            rankService.updateById(rank);
-            RankDTO rankDTO = new RankDTO();
-            rankDTO.setAccumulatedTime(onlineRecord.getEnd() - onlineRecord.getStart());
-            BeanUtils.copyProperties(rank, rankDTO);
-            rankDTO.setUserName(user.getName());
-            return rankDTO;
+        synchronized (lockFor(userId)) {
+            return transactionTemplate.execute(txStatus -> {
+                User user = getUserByUserId(userId);
+                if (user == null) {
+                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
+                }
+
+                AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
+                if (onlineRecord == null) {
+                    throw new ServiceException(CExceptionEnum.USER_OFFLINE, userId);
+                }
+
+                long now = System.currentTimeMillis();
+                Long start = onlineRecord.getStart();
+                long duration = (start != null) ? Math.max(0L, now - start) : 0L;
+                onlineRecord.setStatus(UserStatusEnum.OFFLINE.getStatus());
+                onlineRecord.setEnd(now);
+                int updated = recordMapper.updateOnlineRecordById(onlineRecord);
+                if (updated != 1) {
+                    throw new ServiceException(CExceptionEnum.USER_OFFLINE, userId);
+                }
+
+                int nowWeek = timeHelper.getNowWeek();
+                String term = systemInfo.getTerm();
+                rankMapper.upsertAdd(userId, nowWeek, duration, term);
+                AttendanceRank rank = rankService.selectByUserIdAndWeek(userId, nowWeek);
+
+                RankDTO rankDTO = new RankDTO();
+                rankDTO.setAccumulatedTime(duration);
+                if (rank != null) {
+                    BeanUtils.copyProperties(rank, rankDTO);
+                }
+                rankDTO.setUserName(user.getName());
+                return rankDTO;
+            });
         }
     }
 
-    public Object complaint(Long targetUserId, Long operatorUserId) {
-        User user = getUserByUserId(targetUserId);
-        if (user == null) throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, targetUserId);
-        if (operatorUserId == null) throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, operatorUserId);
-        AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(targetUserId);
-        if (onlineRecord != null) {
-            onlineRecord.setStatus(-1);
-            onlineRecord.setEnd(System.currentTimeMillis());
-            onlineRecord.setOperatorId(operatorUserId);
-            recordService.updateById(onlineRecord);
-            threadPoolTaskExecutor.execute(new EmailThread(mailService, targetUserId, "complaint.html", "[科协签到]: 举报下线通知", null));
-        } else {
-            throw new ServiceException(CExceptionEnum.USER_C_OFFLINE, targetUserId);
+    public Void complaint(Long targetUserId, Long operatorUserId) {
+        if (targetUserId == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, (Long) null);
         }
-        return null;
+        if (operatorUserId == null) {
+            throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, (Long) null);
+        }
+
+        synchronized (lockFor(targetUserId)) {
+            return transactionTemplate.execute(txStatus -> {
+                User user = getUserByUserId(targetUserId);
+                if (user == null) {
+                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, targetUserId);
+                }
+
+                AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(targetUserId);
+                if (onlineRecord == null) {
+                    throw new ServiceException(CExceptionEnum.USER_C_OFFLINE, targetUserId);
+                }
+                if (userMapper.selectByUserId(operatorUserId) == null) {
+                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, operatorUserId);
+                }
+                onlineRecord.setStatus(UserStatusEnum.FORCE_OFFLINE.getStatus());
+                onlineRecord.setEnd(System.currentTimeMillis());
+                onlineRecord.setOperatorId(operatorUserId);
+                int updated = recordMapper.updateOnlineRecordById(onlineRecord);
+                if (updated != 1) {
+                    throw new ServiceException(CExceptionEnum.USER_C_OFFLINE, targetUserId);
+                }
+                runAfterCommit(() -> threadPoolTaskExecutor.execute(
+                        new EmailThread(mailService, targetUserId, "complaint.html", "[科协签到]: 举报下线通知", null)
+                ));
+                return null;
+            });
+        }
     }
 
-    public void helpSignOut(Long userId) {
-        AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
-        if (onlineRecord != null) {
-            onlineRecord.setStatus(-1);
-            onlineRecord.setEnd(System.currentTimeMillis());
-            onlineRecord.setOperatorId(5201314L);
-            recordService.updateById(onlineRecord);
+    public boolean helpSignOut(Long userId) {
+        if (userId == null) {
+            return false;
+        }
+        synchronized (lockFor(userId)) {
+            Boolean signedOut = transactionTemplate.execute(txStatus -> {
+                AttendanceRecord onlineRecord = recordService.getOnlineRecordByUserId(userId);
+                if (onlineRecord == null) {
+                    return false;
+                }
+                onlineRecord.setStatus(UserStatusEnum.FORCE_OFFLINE.getStatus());
+                onlineRecord.setEnd(System.currentTimeMillis());
+                onlineRecord.setOperatorId(SYSTEM_OPERATOR_ID);
+                return recordMapper.updateOnlineRecordById(onlineRecord) == 1;
+            });
+            return Boolean.TRUE.equals(signedOut);
         }
     }
 
     public User getUserByUserId(Long userId) {
+        if (userId == null) {
+            return null;
+        }
         return userMapper.selectByUserId(userId);
     }
 
-    @Transactional
-    public RankDTO modifyTime(String operation, Long userId, String time, String token, Integer week) {
-        if (week == null) {
-            week = timeHelper.getNowWeek();
+    public static BigDecimal parseAndValidateHours(String rawTime, boolean allowZero) {
+        if (rawTime == null || rawTime.isBlank()) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "时长不能为空");
         }
-        if (!token.equals(systemInfo.getPassword())) {
-            throw new ServiceException(CExceptionEnum.PASSWORD_INCORRECT);
+        String trimmed = rawTime.trim();
+        if (!HOURS_PATTERN.matcher(trimmed).matches()) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "时长格式不合法");
         }
-        int status;
-        long res = (long) (Double.parseDouble(time) * 60 * 60 * 1000);
-        switch (operation) {
-            case "add":
-                rankMapper.add(userId, week, res);
-                status = UserStatusEnum.SYSTEM_GIVEN.getStatus();
-                break;
-            case "sub":
-                rankMapper.sub(userId, week, res);
-                status = UserStatusEnum.SYSTEM_TAKEN.getStatus();
-                break;
-            case "set": // 忘记签到的人太多辣，直接设成18h X)
-                rankMapper.set(userId, week, res);
-                status = UserStatusEnum.SYSTEM_GIVEN.getStatus();
-                break;
-            default:
-                throw new ServiceException(CExceptionEnum.UNKNOWN, userId);
+        BigDecimal hours;
+        try {
+            hours = new BigDecimal(trimmed);
+        } catch (NumberFormatException e) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "时长格式不合法");
         }
-        RankDTO rankDTO = new RankDTO();
-        AttendanceRank attendanceRank = rankService.selectByUserIdAndWeek(userId, week);
-        if (attendanceRank != null) {
-            BeanUtils.copyProperties(attendanceRank, rankDTO);
+        if (allowZero) {
+            if (hours.compareTo(BigDecimal.ZERO) < 0 || hours.compareTo(MAX_HOURS_PER_WEEK) > 0) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "时长必须在 0 到 168 小时之间");
+            }
         } else {
-            AttendanceRank iRank = new AttendanceRank(
-                    null,
-                    userId,
-                    timeHelper.getNowWeek(),
-                    res,
-                    systemInfo.getTerm()
-            );
-            rankService.insert(iRank);
+            if (hours.compareTo(BigDecimal.ZERO) <= 0 || hours.compareTo(MAX_HOURS_PER_WEEK) > 0) {
+                throw new ServiceException(CExceptionEnum.INVALID_PARAM, "时长必须大于 0 且不超过 168 小时");
+            }
         }
-        long l = System.currentTimeMillis();
-        AttendanceRecord attendanceRecord = new AttendanceRecord(l + "" + userId, userId, l, null, status,
-                5201314L, systemInfo.getTerm(), res);
-        recordMapper.insert(attendanceRecord);
-        return rankDTO;
+        return hours;
     }
 
-    public Map<String, Object> importUser(MultipartFile file, String password) {
-        Map<String, Object> map = new HashMap<>();
-        if (!systemInfo.getPassword().equals(password)) {
-            map.put("result", "密码不正确");
-            return map;
+    public RankDTO modifyTime(String operation, Long userId, String time, String token, Integer week) {
+        return modifyTime(operation, userId, time, week);
+    }
+
+    public RankDTO modifyTime(String operation, Long userId, String time, Integer week) {
+        long operatorId = AdminAuthContext.requireCurrentUserId();
+        return modifyTimeInternal(operation, userId, time, week, operatorId);
+    }
+
+    public RankDTO modifyTimeInternal(String operation, Long userId, String time, Integer week, Long operatorId) {
+        if (userId == null || operation == null || operation.isBlank() || time == null || time.isBlank()) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM);
         }
+        if (operatorId == null) {
+            throw new ServiceException(CExceptionEnum.UNAUTHORIZED);
+        }
+        if (!"add".equals(operation) && !"sub".equals(operation) && !"set".equals(operation)) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不支持的操作类型: " + operation);
+        }
+
+        BigDecimal hours = parseAndValidateHours(time, "set".equals(operation));
+        long millis = hours.multiply(MILLIS_PER_HOUR)
+                .setScale(0, RoundingMode.HALF_UP)
+                .longValueExact();
+
+        int targetWeek = (week == null) ? timeHelper.getNowWeek() : week;
+        if (targetWeek < MIN_WEEK || targetWeek > MAX_WEEK) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "周序必须在 1 到 53 之间");
+        }
+
+        synchronized (lockFor(userId)) {
+            return transactionTemplate.execute(txStatus -> {
+                User user = getUserByUserId(userId);
+                if (user == null) {
+                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
+                }
+
+                String term = systemInfo.getTerm();
+                // 先确保排名行存在，再锁定读取最新余额，避免并发签退影响流水差额。
+                rankMapper.upsertAdd(userId, targetWeek, 0L, term);
+                AttendanceRank rank = rankMapper.lockByUserIdAndWeek(userId, targetWeek, term);
+                long before = rank.getTotalTime();
+                long after = switch (operation) {
+                    case "add" -> Math.addExact(before, millis);
+                    case "sub" -> Math.max(0L, before - millis);
+                    case "set" -> millis;
+                    default -> throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不支持的操作类型: " + operation);
+                };
+
+                rank.setTotalTime(after);
+                RankDTO rankDTO = new RankDTO();
+                BeanUtils.copyProperties(rank, rankDTO);
+                rankDTO.setUserName(user.getName());
+                if (before == after) {
+                    return rankDTO;
+                }
+
+                rankMapper.updateById(rank);
+                int status = (after > before ? UserStatusEnum.SYSTEM_GIVEN : UserStatusEnum.SYSTEM_TAKEN).getStatus();
+                long now = System.currentTimeMillis();
+                AttendanceRecord attendanceRecord = new AttendanceRecord(
+                        generateRecordId(now, userId),
+                        userId,
+                        now,
+                        null,
+                        status,
+                        operatorId,
+                        term,
+                        Math.abs(after - before)
+                );
+                recordMapper.insert(attendanceRecord);
+                return rankDTO;
+            });
+        }
+    }
+
+    @Transactional
+    public Map<String, Object> importUser(MultipartFile file) {
+        Map<String, Object> map = new HashMap<>();
         dataDao(file, map);
         return map;
     }
 
-    public Map<String, Object> deleteUser(String ids, String password) {
+    @Transactional
+    public Map<String, Object> deleteUser(String ids) {
         Map<String, Object> map = new HashMap<>();
-        if (!systemInfo.getPassword().equals(password)) {
-            map.put("result", "密码不正确");
+        if (ids == null || ids.isBlank()) {
+            map.put("result", "无效的用户ID");
             return map;
         }
 
         List<Long> idList = new ArrayList<>();
         for (String id : ids.split(",")) {
+            String trimmed = id.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
             try {
-                idList.add(Long.parseLong(id.trim()));
+                idList.add(Long.parseLong(trimmed));
             } catch (NumberFormatException e) {
-                // Invalid ID, skip it
+                log.warn("忽略非法用户 ID: {}", trimmed);
             }
         }
 
@@ -271,80 +417,50 @@ public class UserService {
             return map;
         }
 
-        try {
-            int deleteCount = userMapper.delete(idList);
-            map.put("result", "成功删除 " + deleteCount + " 名用户");
-        } catch (Exception e) {
-            e.printStackTrace();
-            map.put("result", "删除过程中出现错误: " + e.getMessage());
+        // DELETE locks the same rows as signIn until this transaction completes.
+        int deleteCount = userMapper.delete(idList);
+        if (userMapper.countOnline(idList, systemInfo.getTerm()) > 0) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "请先签退在线用户再删除");
         }
-
+        map.put("result", "成功删除 " + deleteCount + " 名用户");
         return map;
     }
 
-    public Map<String, Object> addSingleUser(User user, String password) {
+    @Transactional
+    public Map<String, Object> addSingleUser(User user) {
         Map<String, Object> map = new HashMap<>();
-        if (!systemInfo.getPassword().equals(password)) {
-            map.put("result", "密码不正确");
-            return map;
-        }
-        String info = "";
-        if (isNull(user)) {
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "用户数据不全(除github)";
-        }
-        if (!checkMail(user.getEmail())) {
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "邮箱检验不通过";
-        }
-
-        if (String.valueOf(user.getId()).length() != "2000300223".length()) {
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "学号长度不对";
-        }
-
-        String[] location = {"5109", "5111", "5108"};
-        if (Arrays.stream(location).noneMatch(v -> v.equals(user.getLocation()))) {
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "所在位置有问题";
-        }
-
-        String[] dept = {"多媒体部", "软件部", "硬件部", "安全部", "老人"};
-        if (Arrays.stream(dept).noneMatch(v -> v.equals(user.getDept()))) {
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "所在部门有问题";
+        String validationError = validateUser(user, true);
+        if (validationError != null) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, validationError);
         }
 
         QueryWrapper<User> userQueryWrapper = new QueryWrapper<>();
         userQueryWrapper.eq("id", user.getId());
-        User userExit = insertMapper.selectOne(userQueryWrapper);
+        User userExist = insertMapper.selectOne(userQueryWrapper);
 
-        if (userExit != null) {
-            List<String> change = getChange(userExit, user);
+        String info;
+        if (userExist != null) {
+            user.setRole(null);
+            List<String> change = getChange(userExist, user);
             if (!change.isEmpty()) {
                 insertMapper.updateById(user);
-                info = user.getId() + "(" + user.getName() + ")" + ": " + "更新了数据(" + change + ")";
+                info = user.getId() + "(" + user.getName() + "): 更新了数据(" + change + ")";
+            } else {
+                info = user.getId() + "(" + user.getName() + "): 数据无变化";
             }
         } else {
+            user.setRole(0);
             insertMapper.insert(user);
-            info = user.getId() + "(" + user.getName() + ")" + ": " + "已成功插入";
+            info = user.getId() + "(" + user.getName() + "): 已成功插入";
         }
         map.put("result", info);
         return map;
     }
 
-    public void exportUsersToCsv(HttpServletResponse response, String password, String grade) throws IOException {
-        if (!systemInfo.getPassword().equals(password)) {
-            response.setHeader("Content-Type", "application/json");
-            Map<String, Object> map = new HashMap<>();
-            map.put("code", CExceptionEnum.PASSWORD_INCORRECT.getCode());
-            map.put("msg", CExceptionEnum.PASSWORD_INCORRECT.getMsg());
-            objectMapper.writeValue(response.getOutputStream(), map);
-            return;
-        }
-
-        String filename = "users.csv";
-        response.setContentType("text/csv");
+    public void exportUsersToCsv(HttpServletResponse response, String grade) throws IOException {
         response.setCharacterEncoding("UTF-8");
-        response.setHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
-        response.setHeader("Content-Type", "text/csv; charset=UTF-8");
-        response.setHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
-        response.setHeader("Content-Type", "application/json; charset=UTF-8");
+        response.setContentType("text/csv; charset=UTF-8");
+        response.setHeader("Content-Disposition", "attachment; filename=\"users.csv\"");
 
         try (PrintWriter writer = response.getWriter(); CSVWriter csvWriter = new CSVWriter(writer)) {
             String[] header = {"ID", "Name", "Dept", "Location", "Email", "Github ID", "Grade", "Learn"};
@@ -353,100 +469,131 @@ public class UserService {
             List<User> users = userMapper.selectList(grade);
             for (User user : users) {
                 String[] data = {
-                        String.valueOf(user.getId()),
-                        user.getName(),
-                        user.getDept(),
-                        user.getLocation(),
-                        user.getEmail(),
-                        user.getGithubId(),
-                        user.getGrade(),
-                        user.getLearn()
+                        sanitizeCsvCell(String.valueOf(user.getId())),
+                        sanitizeCsvCell(user.getName()),
+                        sanitizeCsvCell(user.getDept()),
+                        sanitizeCsvCell(user.getLocation()),
+                        sanitizeCsvCell(user.getEmail()),
+                        sanitizeCsvCell(user.getGithubId()),
+                        sanitizeCsvCell(user.getGrade()),
+                        sanitizeCsvCell(user.getLearn())
                 };
                 csvWriter.writeNext(data);
             }
         } catch (IOException e) {
-            response.setHeader("Content-Type", "application/json");
-            Map<String, Object> map = new HashMap<>();
-            map.put("code", CExceptionEnum.SERVER_INTERNAL_ERROR.getCode());
-            map.put("msg", CExceptionEnum.SERVER_INTERNAL_ERROR.getMsg());
-            objectMapper.writeValue(response.getOutputStream(), map);
-            e.printStackTrace();
+            log.error("导出用户 CSV 失败", e);
+            throw e;
         }
     }
 
+    @Transactional
     public void dataDao(MultipartFile file, Map<String, Object> map) {
-        final int[] sum = {0};
-        final int[] inCount = {0};
-        final int[] up = {0};
+        if (file == null || file.isEmpty()) {
+            map.put("info", List.of());
+            map.put("result", "上传文件不能为空");
+            return;
+        }
+
+        int[] sum = {0};
+        int[] inCount = {0};
+        int[] up = {0};
         List<String> userInfo = new ArrayList<>();
-        try {
-            EasyExcel.read(file.getInputStream(), User.class, new PageReadListener<User>(dataList -> {
-                for (User demoData : dataList) {
+
+        try (InputStream inputStream = file.getInputStream()) {
+            FastExcel.read(inputStream, User.class, new ReadListener<User>() {
+                @Override
+                public void invoke(User demoData, AnalysisContext context) {
                     sum[0]++;
-
-                    if (isNull(demoData)) {
-                        info(userInfo, demoData, "用户数据不全(除github)");
-                        continue;
-                    }
-
-                    if (!checkMail(demoData.getEmail())) {
-                        info(userInfo, demoData, "邮箱检验不通过");
-                        continue;
-                    }
-
-                    if (String.valueOf(demoData.getId()).length() != "2000300223".length()) {
-                        info(userInfo, demoData, "邮箱长度不正确");
-                        continue;
-                    }
-
-                    String[] location = {"5109", "5111", "5108"};
-                    if (Arrays.stream(location).noneMatch(v -> v.equals(demoData.getLocation()))) {
-                        info(userInfo, demoData, "所在位置存在问题");
-                        continue;
-                    }
-
-                    String[] dept = {"多媒体部", "软件部", "硬件部", "安全部", "老人"};
-                    if (Arrays.stream(dept).noneMatch(v -> v.equals(demoData.getDept()))) {
-                        info(userInfo, demoData, "所在部门存在问题");
-                        continue;
+                    String error = validateUser(demoData, false);
+                    if (error != null) {
+                        userInfo.add(error);
+                        return;
                     }
 
                     QueryWrapper<User> userQueryWrapper = new QueryWrapper<>();
                     userQueryWrapper.eq("id", demoData.getId());
-                    User user = insertMapper.selectOne(userQueryWrapper);
+                    User existing = insertMapper.selectOne(userQueryWrapper);
 
-                    if (user != null) {
-                        List<String> change = getChange(user, demoData);
+                    if (existing != null) {
+                        demoData.setRole(null);
+                        List<String> change = getChange(existing, demoData);
                         if (!change.isEmpty()) {
                             insertMapper.updateById(demoData);
-                            info(userInfo, user, "更新了数据(" + change + ")");
+                            info(userInfo, existing, "更新了数据(" + change + ")");
                             up[0]++;
                         }
                     } else {
+                        demoData.setRole(0);
                         insertMapper.insert(demoData);
                         inCount[0]++;
                     }
                 }
-            })).sheet().doRead();
+
+                @Override
+                public void doAfterAllAnalysed(AnalysisContext context) {
+                }
+            }).sheet().doRead();
         } catch (IOException e) {
-            e.printStackTrace();
-            map.put("result", "传入异常");
+            log.error("批量导入用户 Excel 失败", e);
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "读取用户文件失败");
         }
+
         map.put("info", userInfo);
         map.put("result", "总共人数:" + sum[0] + " 修改人数:" + up[0] + " 新增人数:" + inCount[0]);
     }
 
+    private String validateUser(User user, boolean requireGrade) {
+        if (user == null || isNull(user)) {
+            Long id = user == null ? null : user.getId();
+            String name = user == null ? null : user.getName();
+            return id + "(" + name + "): 用户数据不全(除github)";
+        }
+        if (user.getLearn() == null || user.getLearn().isBlank()) {
+            return user.getId() + "(" + user.getName() + "): 学习方向不能为空";
+        }
+        String grade = user.getGrade();
+        if (grade == null || grade.isBlank()) {
+            if (requireGrade) {
+                return user.getId() + "(" + user.getName() + "): 年级不能为空";
+            }
+            user.setGrade(null);
+        } else {
+            String trimmedGrade = grade.trim();
+            if (!GRADE_PATTERN.matcher(trimmedGrade).matches()) {
+                return user.getId() + "(" + user.getName() + "): 年级格式不正确";
+            }
+            user.setGrade(trimmedGrade);
+        }
+        if (!checkMail(user.getEmail())) {
+            return user.getId() + "(" + user.getName() + "): 邮箱检验不通过";
+        }
+        long studentId = user.getId();
+        if (studentId < MIN_STUDENT_ID || studentId > MAX_STUDENT_ID) {
+            return user.getId() + "(" + user.getName() + "): 学号长度不正确";
+        }
+        if (!VALID_LOCATIONS.contains(user.getLocation())) {
+            return user.getId() + "(" + user.getName() + "): 所在位置存在问题";
+        }
+        if (!VALID_DEPTS.contains(user.getDept())) {
+            return user.getId() + "(" + user.getName() + "): 所在部门存在问题";
+        }
+        return null;
+    }
+
     public void info(List<String> list, User user, String msg) {
-        list.add(user.getId() + "(" + user.getName() + ")" + ": " + msg);
+        list.add(user.getId() + "(" + user.getName() + "): " + msg);
     }
 
     public boolean isNull(User user) {
-        return user.getId() == null || user.getDept() == null || user.getLocation() == null || user.getName() == null || user.getEmail() == null;
+        return user.getId() == null
+                || user.getDept() == null || user.getDept().isBlank()
+                || user.getLocation() == null || user.getLocation().isBlank()
+                || user.getName() == null || user.getName().isBlank()
+                || user.getEmail() == null || user.getEmail().isBlank();
     }
 
     public boolean checkMail(String email) {
-        String regEx = "^[A-Za-z\\d]+([-_.][A-Za-z\\d]+)*@([A-Za-z\\d]+[-.])+[A-Za-z\\d]{2,4}$";
-        return Pattern.matches(regEx, email);
+        return email != null && EMAIL_PATTERN.matcher(email.trim()).matches();
     }
 
     public List<String> getChange(User oU, User nU) {
@@ -456,41 +603,89 @@ public class UserService {
             f.setAccessible(true);
             try {
                 if (!Objects.equals(f.get(oU), f.get(nU))) {
-                    if ("githubId".equals(f.getName()) && f.get(nU) == null) {
+                    if (("githubId".equals(f.getName()) || "role".equals(f.getName())) && f.get(nU) == null) {
                         continue;
                     }
                     info.add(f.get(oU) + "->" + f.get(nU));
                 }
             } catch (IllegalAccessException e) {
-                e.printStackTrace();
+                log.error("比较用户字段变更失败: field={}", f.getName(), e);
             }
         }
         return info;
     }
 
-    public String encrypt(String text, String key) {
-        byte[] textBytes = text.getBytes(StandardCharsets.UTF_8);
-        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
-
-        // 循环异或加密
-        byte[] encryptedBytes = new byte[textBytes.length];
-        for (int i = 0; i < textBytes.length; i++) {
-            encryptedBytes[i] = (byte) (textBytes[i] ^ keyBytes[i % keyBytes.length]);
-        }
-
-        // Base64编码
-        return Base64.getEncoder().encodeToString(encryptedBytes);
-    }
-
-    @Transactional
     public String login(Long id, String password) {
-        User user = userMapper.selectByUserId(id);
-        if (user != null && user.getRole() > 0 && systemInfo.getPassword().equals(password)) {
-            return encrypt(id.toString(), "kexieisbest");
-        } else {
+        if (id == null || password == null || password.isBlank()) {
             throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
         }
+        String expectedPassword = systemInfo.getPassword();
+        if (expectedPassword == null || expectedPassword.isEmpty()) {
+            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
+        }
+        User user = userMapper.selectByUserId(id);
+        if (user == null || user.getRole() == null || user.getRole() <= 0) {
+            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
+        }
+        boolean matched = MessageDigest.isEqual(
+                password.getBytes(StandardCharsets.UTF_8),
+                expectedPassword.getBytes(StandardCharsets.UTF_8)
+        );
+        if (!matched) {
+            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
+        }
+        return jwtTokenService.generateToken(user.getId(), user.getRole());
     }
 
+    private Object lockFor(Long userId) {
+        int idx = Math.floorMod(Long.hashCode(userId), userLocks.length);
+        return userLocks[idx];
+    }
 
+    private void evictExpiredDefenders(long now) {
+        if (defenderMap.size() > DEFENDER_CLEANUP_THRESHOLD) {
+            defenderMap.entrySet().removeIf(entry -> now - entry.getValue() > DEFEND_WINDOW_MS);
+        }
+    }
+
+    private String generateRecordId(long timestamp, Long userId) {
+        return timestamp + "_" + userId + "_" + (RECORD_ID_SEQ.incrementAndGet() & 0xFFFF);
+    }
+
+    private String sanitizeCsvCell(String value) {
+        if (value == null || value.isEmpty()) {
+            return value;
+        }
+        String stripped = value.stripLeading();
+        if (stripped.isEmpty()) {
+            return value;
+        }
+        char first = stripped.charAt(0);
+        if (first == '=' || first == '+' || first == '-' || first == '@'
+                || value.charAt(0) == '\t' || value.charAt(0) == '\r' || value.charAt(0) == '\n') {
+            return "'" + value;
+        }
+        return value;
+    }
+
+    private void runAfterCommit(Runnable task) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    executeAfterCommitSafely(task);
+                }
+            });
+        } else {
+            executeAfterCommitSafely(task);
+        }
+    }
+
+    private void executeAfterCommitSafely(Runnable task) {
+        try {
+            task.run();
+        } catch (Exception e) {
+            log.error("事务提交后异步任务执行失败", e);
+        }
+    }
 }
