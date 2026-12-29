@@ -34,10 +34,14 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 public class ExceptionControllerAdvice {
 
     @ExceptionHandler(ServiceException.class)
-    @ResponseStatus(HttpStatus.OK)
-    public ResultVO<Object> customExceptionHandler(ServiceException e) {
+    public ResponseEntity<ResultVO<Object>> customExceptionHandler(ServiceException e) {
         log.warn("Service exception [{}]: {}", e.getCode(), e.getMsg());
-        return ResultHelper.error(e.getCode(), e.getMsg());
+        HttpStatus status = switch (e.getCode()) {
+            case -403 -> HttpStatus.FORBIDDEN;
+            case -401 -> HttpStatus.UNAUTHORIZED;
+            default -> HttpStatus.OK;
+        };
+        return ResponseEntity.status(status).body(ResultHelper.error(e.getCode(), e.getMsg()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

@@ -5,8 +5,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.sanyuankexie.attendance.common.security.AdminAuthContext;
 import org.sanyuankexie.attendance.common.security.AdminPrincipal;
 import org.sanyuankexie.attendance.common.security.JwtTokenService;
-import org.sanyuankexie.attendance.mapper.UserMapper;
-import org.sanyuankexie.attendance.model.User;
+import org.sanyuankexie.attendance.service.AdminService;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.AsyncHandlerInterceptor;
@@ -21,11 +20,11 @@ public class AuthInterceptor implements AsyncHandlerInterceptor {
     private static final String UNAUTHORIZED_BODY = "{\"code\":-401,\"msg\":\"未登录或登录已过期\"}";
 
     private final JwtTokenService jwtTokenService;
-    private final UserMapper userMapper;
+    private final AdminService adminService;
 
-    public AuthInterceptor(JwtTokenService jwtTokenService, UserMapper userMapper) {
+    public AuthInterceptor(JwtTokenService jwtTokenService, AdminService adminService) {
         this.jwtTokenService = jwtTokenService;
-        this.userMapper = userMapper;
+        this.adminService = adminService;
     }
 
     @Override
@@ -42,12 +41,9 @@ public class AuthInterceptor implements AsyncHandlerInterceptor {
             Optional<AdminPrincipal> principalOpt = jwtTokenService.parseToken(token);
             if (principalOpt.isPresent()) {
                 AdminPrincipal principal = principalOpt.get();
-                if (principal.role() > 0) {
-                    User user = userMapper.selectByUserId(principal.userId());
-                    if (user != null && user.getRole() != null && user.getRole() > 0) {
-                        AdminAuthContext.set(new AdminPrincipal(user.getId(), user.getRole()));
-                        return true;
-                    }
+                if (adminService.isCurrent(principal)) {
+                    AdminAuthContext.set(principal);
+                    return true;
                 }
             }
         }

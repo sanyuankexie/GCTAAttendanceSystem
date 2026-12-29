@@ -19,12 +19,23 @@ public final class AdminAuthContext {
         return Optional.ofNullable(CURRENT.get());
     }
 
-    public static long requireCurrentUserId() {
+    public static AdminPrincipal requireCurrent() {
         AdminPrincipal principal = CURRENT.get();
         if (principal == null) {
             throw new ServiceException(CExceptionEnum.UNAUTHORIZED);
         }
-        return principal.userId();
+        return principal;
+    }
+
+    public static long requireCurrentUserId() {
+        return requireCurrent().userId();
+    }
+
+    public static void checkDepartment(String dept) {
+        String scope = requireCurrent().dept();
+        if (scope != null && !scope.equals(dept)) {
+            throw new ServiceException(CExceptionEnum.FORBIDDEN);
+        }
     }
 
     public static void clear() {

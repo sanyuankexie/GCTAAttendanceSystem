@@ -14,7 +14,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
@@ -24,7 +23,6 @@ import java.util.Optional;
 @Slf4j
 public class JwtTokenService {
     private static final String HMAC_ALGORITHM = "HmacSHA256";
-    private static final String FALLBACK_SALT = ":gcta-attendance-jwt-salt-v1";
     private static final long EXPIRATION_SECONDS = 24L * 60L * 60L;
     private static final String ENCODED_HEADER = Base64.getUrlEncoder()
             .withoutPadding()
@@ -36,17 +34,18 @@ public class JwtTokenService {
     @Autowired
     public JwtTokenService(
             ObjectMapper objectMapper,
-            @Value("${attendance.jwt-secret:}") String jwtSecret,
-            @Value("${attendance.password:}") String fallbackPassword) {
+            @Value("${attendance.jwt-secret:}") String jwtSecret) {
         this.objectMapper = objectMapper;
-        this.signingKey = deriveSigningKey(jwtSecret, fallbackPassword);
+        this.signingKey = deriveSigningKey(jwtSecret);
     }
 
-    public String generateToken(long userId, int role) {
+    public String generateToken(AdminPrincipal principal) {
         long nowSeconds = Instant.now().getEpochSecond();
         ObjectNode payload = objectMapper.createObjectNode();
-        payload.put("sub", Long.toString(userId));
-        payload.put("role", role);
+        payload.put("sub", Long.toString(principal.userId()));
+        payload.put("role", principal.role());
+        payload.put("dept", principal.dept());
+        payload.put("ver", principal.version());
         payload.put("iat", nowSeconds);
         payload.put("exp", nowSeconds + EXPIRATION_SECONDS);
 
@@ -105,7 +104,11 @@ public class JwtTokenService {
 
             long userId = Long.parseLong(subNode.asText());
             int role = roleNode.asInt();
-            return Optional.of(new AdminPrincipal(userId, role));
+            String version = payload.path("ver").asText("");
+            if (version.isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(new AdminPrincipal(userId, role, payload.path("dept").asText(null), version));
         } catch (IllegalArgumentException | IOException e) {
             return Optional.empty();
         }
@@ -121,22 +124,13 @@ public class JwtTokenService {
         }
     }
 
-    private static byte[] deriveSigningKey(String jwtSecret, String fallbackPassword) {
+    private static byte[] deriveSigningKey(String jwtSecret) {
         if (jwtSecret != null && !jwtSecret.isBlank()) {
             return jwtSecret.getBytes(StandardCharsets.UTF_8);
         }
-        if (fallbackPassword != null && !fallbackPassword.isBlank()) {
-            String seed = fallbackPassword + FALLBACK_SALT;
-            try {
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                return digest.digest(seed.getBytes(StandardCharsets.UTF_8));
-            } catch (NoSuchAlgorithmException e) {
-                throw new IllegalStateException("SHA-256 algorithm unavailable", e);
-            }
-        }
         byte[] randomKey = new byte[32];
         new SecureRandom().nextBytes(randomKey);
-        log.warn("Both attendance.jwt-secret and attendance.password are blank; generated an ephemeral random JWT signing key");
+        log.warn("attendance.jwt-secret is blank; generated an ephemeral random JWT signing key");
         return randomKey;
     }
 }

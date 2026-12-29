@@ -11,6 +11,7 @@ import java.util.Arrays;
 @Configuration
 public class WebMvcConfig implements WebMvcConfigurer {
     private static final String[] ADMIN_PROTECTED_PATHS = {
+            "/api/admin/**",
             "/api/appeal/getAppeal",
             "/api/appeal/dealAppeal",
             "/api/user/modify",
