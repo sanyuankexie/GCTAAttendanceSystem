@@ -2,6 +2,45 @@
 
 这是一个面向桂林电子科技大学三院科协的签到系统（后端部分）
 
+## 管理员账号与换届
+
+### 升级及首次启动
+
+1. 停写并备份数据库，安排后端与管理端同步升级。已由 Flyway 管理的 V1 库启用 `FLYWAY_ENABLED=true` 迁移至 V2。空库同样启用 Flyway。未接入 Flyway 的旧库先按下文检查表结构和唯一索引，保持 Flyway 关闭，由维护者在备份后的库上单独执行一次 [V2 建表脚本](src/main/resources/db/migration/V2__admin_accounts.sql)。不要重跑 V1。
+2. 原 `user.role` 只保留历史信息。可用 ``SELECT id, name, dept, role FROM `user` WHERE role > 0`` 核对旧名单。旧值 1 是主席团，2 至 5 分别是软件、多媒体、硬件、安全部。审核后手动授权，不会自动导入密码或提升权限。
+3. 删除旧的 `ATTENDANCE_PASSWORD` 配置，设置独立的 `ATTENDANCE_JWT_SECRET`（至少 32 个随机字节）。在一个实例上通过部署密钥配置 `ATTENDANCE_BOOTSTRAP_ID`（10 位真实学号）和 `ATTENDANCE_BOOTSTRAP_PASSWORD`（至少 10 个字符，最多 72 个 UTF-8 字节），仅在账号表为空时初始化。初始超管允许尚无成员记录，待录入同学号成员后会自动显示其姓名。未配置这两项时不生成默认账号。启用 `SPRING_PROFILES_ACTIVE=prod` 时，缺少可用超管或 JWT 密钥不足 32 字节会阻止启动。仅非生产模式允许留空密钥并在重启时生成临时密钥。
+4. 登录确认后移除两个初始化变量并重启。在“管理员账号”中给已有成员分配角色和独立密码。通过私密渠道分别交付初始密码，提醒本人到“个人中心”修改。旧登录凭证全部失效。
+5. 换届时先新增接任超管，由接任者登录并停用或删除原账号。本人无法修改自己的角色、停用或删除自己。已停用账号仍保护对应成员，移除管理账号后才能删除成员。删除管理账号保留成员和操作记录。
+
+### 发版检查
+
+- 在副本上验证升级，核对 V1 四张表的字段、字符集与存储引擎。业务表需要支持行锁和事务的 InnoDB，成员姓名、部门与日志需要支持中文。V2 仅新增两张管理表。所有环境启动时均检查这两张表及查询所需的字段。
+- 对照实际学期更新 `ATTENDANCE_TERM`、`ATTENDANCE_WEEK`、`ATTENDANCE_GRADE`，不要直接使用样例学期。多实例共用独立 JWT 密钥，先在单实例初始化超管，撤下初始化变量后再扩容。
+- 核对 `ATTENDANCE_MAIL_TARGET` 对应学号、邮箱和角色。每周全员报表只发送给仍启用的超管或主席团成员。未指定、未授权或缺少成员资料时跳过。换届时应同步更新收件配置。
+- 部署后验证超管登录、部长仅查看本部门、撤权后旧会话返回 401、成员编辑和导出，以及学生端全榜与签到。确认不混用新旧版本，旧版本仍读取历史角色和共享密码。
+- 如果上线失败，先停写并保留升级后的数据副本，核对新增考勤后再决定回滚范围。若恢复旧版，须同步回退管理端并核对旧角色和凭据，避免恢复已撤销的授权。不要直接删除新表或覆盖上线后的签到记录。
+
+### 权限与接口
+
+| 新角色 | 业务范围 | 操作日志 | 管理账号 |
+| --- | --- | --- | --- |
+| 1 超级管理员 | 全部 | 全部 | 可管理其他账号 |
+| 2 主席团 | 全部 | 全部 | 无 |
+| 3 部门部长 | 指定部门 | 本人 | 无 |
+
+部长的管理部门与个人所属部门独立，覆盖成员读写、导入、申诉、改时和导出。Excel 出现跨部门写入会整批回滚。申诉提醒发给该部门启用的部长，缺少部长时发给启用的主席团成员。部长不能修改管理员的姓名或邮箱。已删除但有考勤、排名或申诉历史的学号，须由主席团或超管复核恢复。
+
+- `POST /api/user/login` 提交 `id` 和 `password`，后续请求带 `Authorization: Bearer <token>`。未登录或会话失效返回 HTTP 401，权限不足返回 HTTP 403。其他业务错误检查响应中的 `code`。
+- `GET /api/admin/me` 查看当前账号。个人改密使用 `PUT /api/admin/password`，提交 `oldPassword` 和 `password`。
+- `GET /api/admin/accounts` 列出账号，POST 同路径提交 `id, role, dept, password`。PUT 至 `/api/admin/accounts/{id}` 提交 `role, dept, enabled`，DELETE 同路径删除。PUT 至 `/api/admin/accounts/{id}/password` 提交新 `password`。角色、状态、密码变化后原会话失效。
+- `GET /api/admin/logs` 和 `GET /api/admin/members` 使用 `page`、`size` 分页，每页最多 100 条，返回 `total` 和 `records`。成员支持按学号、姓名、部门、年级、位置、方向和 GitHub ID 筛选，编辑复用 `POST /api/user/addSingleUser`，表单传 `updateOnly=true` 时不会重建已删除成员。未传该参数的旧请求保留新增或更新行为。
+
+### 学生端全员周榜
+
+`GET /api/record/rank` 默认公开返回本学期本周时长大于零的所有在册成员，包含姓名、完整学号、部门、教室和时长。按时长降序、学号升序排序。学生端仍使用学号签到，部署时需考虑完整学号扩大公开范围的影响。
+
+可选 `scope=freshman` 或 `scope=senior`。年级与当前年级相同为新人，较早为老人。排名与报表将 23 和 2023 视为同一入学年，成员资料本身保持原值。空年级和未来年级只出现在全榜，响应省略 `senior`。仍保留旧 `/api/record/topFive` 接口。
+
 ## 开发相关
 
 ### 运行用于测试的 mysql
@@ -13,7 +52,7 @@ docker run --detach --name mariadb -p 3306:3306 --env MARIADB_ROOT_PASSWORD=1234
 
 签到和调整时长依赖 `attendance_rank` 的完整联合唯一索引。服务启动时只读检查索引，缺失或存在冲突时会停止启动。
 
-- **空库**：创建数据库并配置 `DB_URL`、数据库账号和密码。首次启动设置环境变量 `FLYWAY_ENABLED=true`，由 Flyway 执行 `V1__init_schema.sql`。已经由 Flyway 管理的库可继续启用迁移。
+- **空库**：创建数据库并配置 `DB_URL`、数据库账号和密码。首次启动设置环境变量 `FLYWAY_ENABLED=true`，由 Flyway 顺序执行 V1、V2 迁移。已经由 Flyway 管理的库可继续启用迁移。
 - **已有数据且未接入 Flyway 的旧库**：显式设置 `FLYWAY_ENABLED=false`（dev 配置默认开启），避免直接套用建库脚本。停写并备份后，在实际业务库执行以下检查。
 
 ```sql
