@@ -38,7 +38,7 @@ public class User {
     @ExcelProperty("方向")
     private String learn;
 
-    /** Role code: 2=software, 3=multimedia, 4=hardware, 5=security, 1=presidium */
+    /** Legacy import column only. Administrator access is stored in admin_account. */
     @ExcelProperty("权限")
     private Integer role;
 }

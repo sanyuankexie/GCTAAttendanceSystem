@@ -51,7 +51,13 @@ public class MailService {
         if (userId == null) {
             return;
         }
-        User user = userMapper.selectByUserId(userId);
+        // The recipient may have lost access while the weekly report was queued.
+        User user = attachmentData == null ? userMapper.selectByUserId(userId)
+                : userMapper.selectWeeklyReportRecipient(userId);
+        if (attachmentData != null && user == null) {
+            log.warn("周报接收人 {} 缺少成员资料或全局管理权限，已跳过发送", userId);
+            return;
+        }
         if (user == null || user.getEmail() == null || user.getEmail().isBlank()) {
             return;
         }

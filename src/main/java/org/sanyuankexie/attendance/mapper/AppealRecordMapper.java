@@ -30,9 +30,9 @@ public interface AppealRecordMapper {
     @Select("SELECT * FROM appeal_record WHERE id = #{id} FOR UPDATE")
     @Results(id = "appealRecordSingle", value = {
             @Result(property = "appealUser", column = "appeal_user_id",
-                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectByUserId")),
+                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.lockByUserId")),
             @Result(property = "operator", column = "operator_id",
-                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectByUserId")),
+                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectOperator")),
             @Result(property = "appealImageUrls", column = "appeal_image_urls",
                     typeHandler = JacksonTypeHandler.class)
     })
@@ -58,7 +58,7 @@ public interface AppealRecordMapper {
             @Result(property = "appealUser", column = "appeal_user_id",
                     one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectByUserId")),
             @Result(property = "operator", column = "operator_id",
-                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectByUserId")),
+                    one = @One(select = "org.sanyuankexie.attendance.mapper.UserMapper.selectOperator")),
             @Result(property = "appealImageUrls", column = "appeal_image_urls",
                     typeHandler = JacksonTypeHandler.class)
     })

@@ -38,6 +38,7 @@ public class AppealService {
     private final AttendanceRecordMapper attendanceRecordMapper;
     private final UserMapper userMapper;
     private final UserService userService;
+    private final AdminService adminService;
     private final MailService mailService;
     private final ThreadPoolTaskExecutor threadPoolTaskExecutor;
 
@@ -47,6 +48,7 @@ public class AppealService {
             AttendanceRecordMapper attendanceRecordMapper,
             UserMapper userMapper,
             UserService userService,
+            AdminService adminService,
             MailService mailService,
             ThreadPoolTaskExecutor threadPoolTaskExecutor
     ) {
@@ -55,6 +57,7 @@ public class AppealService {
         this.attendanceRecordMapper = attendanceRecordMapper;
         this.userMapper = userMapper;
         this.userService = userService;
+        this.adminService = adminService;
         this.mailService = mailService;
         this.threadPoolTaskExecutor = threadPoolTaskExecutor;
     }
@@ -119,8 +122,10 @@ public class AppealService {
             log.warn("发送申诉提醒失败: 找不到用户 {}", studentId);
             return;
         }
-        int department = mapDepartment(user.getDept());
-        List<User> managers = userMapper.selectDepartmentManager(department);
+        List<User> managers = userMapper.selectDepartmentManagers(user.getDept());
+        if (managers.isEmpty()) {
+            managers = userMapper.selectPresidium();
+        }
         for (User manager : managers) {
             Long target = manager.getId();
             try {
@@ -134,8 +139,15 @@ public class AppealService {
         }
     }
 
+    @Transactional(readOnly = true)
     public PageResultHelper<AppealRecord> getAppealList(AppealQueryDTO appealQueryDTO) {
         AppealQueryDTO query = appealQueryDTO != null ? appealQueryDTO : new AppealQueryDTO();
+        String dept = query.getDepartment();
+        if (dept == null || dept.isBlank()) {
+            dept = AdminAuthContext.requireCurrent().dept();
+        } else {
+            AdminAuthContext.checkDepartment(dept);
+        }
         int pageNum = (query.getPageNum() == null || query.getPageNum() < 1)
                 ? 1
                 : Math.min(query.getPageNum(), MAX_PAGE_NUM);
@@ -147,7 +159,7 @@ public class AppealService {
         List<AppealRecord> records = appealRecordMapper.selectAppealRecords(
                 query.getAppealId(),
                 query.getName(),
-                query.getDepartment(),
+                dept,
                 query.getTerm(),
                 query.getStudentId(),
                 query.getStatus(),
@@ -158,7 +170,7 @@ public class AppealService {
         long total = appealRecordMapper.countAppealRecords(
                 query.getAppealId(),
                 query.getName(),
-                query.getDepartment(),
+                dept,
                 query.getTerm(),
                 query.getStudentId(),
                 query.getStatus(),
@@ -175,11 +187,13 @@ public class AppealService {
         if (record == null) {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM, "未找到对应的申诉记录");
         }
-        if (record.getStatus() != 0) {
-            throw new ServiceException(CExceptionEnum.APPEAL_ALREADY_DEALT);
-        }
         if (record.getAppealUser() == null || record.getAppealUser().getId() == null) {
             throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST);
+        }
+
+        AdminAuthContext.checkDepartment(record.getAppealUser().getDept());
+        if (record.getStatus() != 0) {
+            throw new ServiceException(CExceptionEnum.APPEAL_ALREADY_DEALT);
         }
 
         User operator = new User();
@@ -217,6 +231,7 @@ public class AppealService {
             userService.modifyTimeInternal("add", appealUserId, addTime, null, operatorId);
         }
 
+        adminService.audit(approved ? "通过申诉" : "驳回申诉", record.getId());
         runAfterCommit(() -> sendMailRemindAppealer(appealUserId));
         return "处理成功";
     }
@@ -230,19 +245,6 @@ public class AppealService {
         } catch (Exception e) {
             log.error("<System><{}>事务提醒发生了一些错误", studentId, e);
         }
-    }
-
-    int mapDepartment(String dept) {
-        if (dept == null) {
-            return 1;
-        }
-        return switch (dept) {
-            case "软件部" -> 2;
-            case "多媒体部" -> 3;
-            case "硬件部" -> 4;
-            case "安全部" -> 5;
-            default -> 1;
-        };
     }
 
     private void runAfterCommit(Runnable task) {

@@ -13,6 +13,7 @@ import org.sanyuankexie.attendance.common.aspect.annotation.ConvertTime;
 import org.sanyuankexie.attendance.common.helper.ResultHelper;
 import org.sanyuankexie.attendance.model.User;
 import org.sanyuankexie.attendance.service.UserService;
+import org.sanyuankexie.attendance.service.AdminService;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -33,7 +34,10 @@ public class UserController {
 
     private final UserService userService;
 
-    public UserController(UserService userService) {
+    private final AdminService adminService;
+
+    public UserController(UserService userService, AdminService adminService) {
+        this.adminService = adminService;
         this.userService = userService;
     }
 
@@ -64,15 +68,13 @@ public class UserController {
                 request.operation(),
                 request.userId(),
                 request.time(),
-                request.token(),
                 request.week()
         ));
     }
 
     @PostMapping("/import")
     public ResultVO<Map<String, Object>> impUser(
-            @RequestPart("user") MultipartFile file,
-            @RequestParam(value = "password", required = false) String password
+            @RequestPart("user") MultipartFile file
     ) {
         return ResultHelper.success(userService.importUser(file));
     }
@@ -80,15 +82,14 @@ public class UserController {
     @PostMapping("/addSingleUser")
     public ResultVO<Map<String, Object>> addUser(
             @ModelAttribute @Valid User user,
-            @RequestParam(value = "password", required = false) String password
+            @RequestParam(value = "updateOnly", defaultValue = "false") boolean updateOnly
     ) {
-        return ResultHelper.success(userService.addSingleUser(user));
+        return ResultHelper.success(userService.addSingleUser(user, updateOnly));
     }
 
     @DeleteMapping("/delete")
     public ResultVO<Map<String, Object>> deleteUser(
-            @RequestParam("ids") String ids,
-            @RequestParam(value = "password", required = false) String password
+            @RequestParam("ids") String ids
     ) {
         return ResultHelper.success(userService.deleteUser(ids));
     }
@@ -96,7 +97,6 @@ public class UserController {
     @GetMapping("/export")
     public void exportUsers(
             HttpServletResponse response,
-            @RequestParam(value = "password", required = false) String password,
             @RequestParam(value = "grade", required = false) String grade
     ) throws IOException {
         userService.exportUsersToCsv(response, grade);
@@ -104,6 +104,6 @@ public class UserController {
 
     @PostMapping("/login")
     public ResultVO<String> login(@Valid @RequestBody LoginRequest request) {
-        return ResultHelper.success(userService.login(request.id(), request.password()));
+        return ResultHelper.success(adminService.login(request.id(), request.password()));
     }
 }

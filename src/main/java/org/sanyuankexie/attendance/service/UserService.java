@@ -3,7 +3,6 @@ package org.sanyuankexie.attendance.service;
 import cn.idev.excel.FastExcel;
 import cn.idev.excel.context.AnalysisContext;
 import cn.idev.excel.read.listener.ReadListener;
-import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.opencsv.CSVWriter;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
@@ -13,7 +12,6 @@ import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
 import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.common.helper.TimeHelper;
 import org.sanyuankexie.attendance.common.security.AdminAuthContext;
-import org.sanyuankexie.attendance.common.security.JwtTokenService;
 import org.sanyuankexie.attendance.mapper.AttendanceRankMapper;
 import org.sanyuankexie.attendance.mapper.AttendanceRecordMapper;
 import org.sanyuankexie.attendance.mapper.UserInsertMapper;
@@ -26,6 +24,7 @@ import org.sanyuankexie.attendance.thread.EmailThread;
 import org.springframework.beans.BeanUtils;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -38,8 +37,6 @@ import java.io.PrintWriter;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -84,7 +81,7 @@ public class UserService {
     private final AttendanceRecordMapper recordMapper;
     private final UserMapper userMapper;
     private final UserInsertMapper insertMapper;
-    private final JwtTokenService jwtTokenService;
+    private final AdminService adminService;
     private final TransactionTemplate transactionTemplate;
 
     public UserService(
@@ -98,7 +95,7 @@ public class UserService {
             AttendanceRecordMapper recordMapper,
             UserMapper userMapper,
             UserInsertMapper insertMapper,
-            JwtTokenService jwtTokenService,
+            AdminService adminService,
             TransactionTemplate transactionTemplate
     ) {
         this.timeHelper = timeHelper;
@@ -111,7 +108,7 @@ public class UserService {
         this.recordMapper = recordMapper;
         this.userMapper = userMapper;
         this.insertMapper = insertMapper;
-        this.jwtTokenService = jwtTokenService;
+        this.adminService = adminService;
         this.transactionTemplate = transactionTemplate;
         for (int i = 0; i < userLocks.length; i++) {
             userLocks[i] = new Object();
@@ -308,10 +305,6 @@ public class UserService {
         return hours;
     }
 
-    public RankDTO modifyTime(String operation, Long userId, String time, String token, Integer week) {
-        return modifyTime(operation, userId, time, week);
-    }
-
     public RankDTO modifyTime(String operation, Long userId, String time, Integer week) {
         long operatorId = AdminAuthContext.requireCurrentUserId();
         return modifyTimeInternal(operation, userId, time, week, operatorId);
@@ -321,7 +314,7 @@ public class UserService {
         if (userId == null || operation == null || operation.isBlank() || time == null || time.isBlank()) {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM);
         }
-        if (operatorId == null) {
+        if (operatorId == null || operatorId != AdminAuthContext.requireCurrentUserId()) {
             throw new ServiceException(CExceptionEnum.UNAUTHORIZED);
         }
         if (!"add".equals(operation) && !"sub".equals(operation) && !"set".equals(operation)) {
@@ -338,53 +331,56 @@ public class UserService {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM, "周序必须在 1 到 53 之间");
         }
 
-        synchronized (lockFor(userId)) {
-            return transactionTemplate.execute(txStatus -> {
-                User user = getUserByUserId(userId);
-                if (user == null) {
-                    throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
-                }
+        return transactionTemplate.execute(txStatus -> {
+            User user = userMapper.lockByUserId(userId);
+            if (user == null) {
+                throw new ServiceException(CExceptionEnum.USER_ID_NO_EXIST, userId);
+            }
 
-                String term = systemInfo.getTerm();
-                // 先确保排名行存在，再锁定读取最新余额，避免并发签退影响流水差额。
-                rankMapper.upsertAdd(userId, targetWeek, 0L, term);
-                AttendanceRank rank = rankMapper.lockByUserIdAndWeek(userId, targetWeek, term);
-                long before = rank.getTotalTime();
-                long after = switch (operation) {
-                    case "add" -> Math.addExact(before, millis);
-                    case "sub" -> Math.max(0L, before - millis);
-                    case "set" -> millis;
-                    default -> throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不支持的操作类型: " + operation);
-                };
+            AdminAuthContext.checkDepartment(user.getDept());
 
-                rank.setTotalTime(after);
-                RankDTO rankDTO = new RankDTO();
-                BeanUtils.copyProperties(rank, rankDTO);
-                rankDTO.setUserName(user.getName());
-                if (before == after) {
-                    return rankDTO;
-                }
+            String term = systemInfo.getTerm();
+            // 先确保排名行存在，再锁定读取最新余额，避免并发签退影响流水差额。
+            rankMapper.upsertAdd(userId, targetWeek, 0L, term);
+            AttendanceRank rank = rankMapper.lockByUserIdAndWeek(userId, targetWeek, term);
+            long before = rank.getTotalTime();
+            long after = switch (operation) {
+                case "add" -> Math.addExact(before, millis);
+                case "sub" -> Math.max(0L, before - millis);
+                case "set" -> millis;
+                default -> throw new ServiceException(CExceptionEnum.INVALID_PARAM, "不支持的操作类型: " + operation);
+            };
 
-                rankMapper.updateById(rank);
-                int status = (after > before ? UserStatusEnum.SYSTEM_GIVEN : UserStatusEnum.SYSTEM_TAKEN).getStatus();
-                long now = System.currentTimeMillis();
-                AttendanceRecord attendanceRecord = new AttendanceRecord(
-                        generateRecordId(now, userId),
-                        userId,
-                        now,
-                        null,
-                        status,
-                        operatorId,
-                        term,
-                        Math.abs(after - before)
-                );
-                recordMapper.insert(attendanceRecord);
+            rank.setTotalTime(after);
+            RankDTO rankDTO = new RankDTO();
+            BeanUtils.copyProperties(rank, rankDTO);
+            rankDTO.setUserName(user.getName());
+            if (before == after) {
                 return rankDTO;
-            });
-        }
+            }
+
+            rankMapper.updateById(rank);
+            int status = (after > before ? UserStatusEnum.SYSTEM_GIVEN : UserStatusEnum.SYSTEM_TAKEN).getStatus();
+            long now = System.currentTimeMillis();
+            AttendanceRecord attendanceRecord = new AttendanceRecord(
+                    generateRecordId(now, userId),
+                    userId,
+                    now,
+                    null,
+                    status,
+                    operatorId,
+                    term,
+                    Math.abs(after - before)
+            );
+            recordMapper.insert(attendanceRecord);
+            adminService.audit("调整签到时长", userId + " · " + term + " 第" + targetWeek
+                    + "周 · " + before + " → " + after + " 毫秒");
+            return rankDTO;
+        });
     }
 
-    @Transactional
+    // 每行取得成员锁后，权限检查都需看到最新提交的账号和历史记录。
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> importUser(MultipartFile file) {
         Map<String, Object> map = new HashMap<>();
         dataDao(file, map);
@@ -417,26 +413,38 @@ public class UserService {
             return map;
         }
 
-        // DELETE locks the same rows as signIn until this transaction completes.
-        int deleteCount = userMapper.delete(idList);
-        if (userMapper.countOnline(idList, systemInfo.getTerm()) > 0) {
+        List<User> members = userMapper.lockMembers(idList);
+        for (User member : members) {
+            AdminAuthContext.checkDepartment(member.getDept());
+        }
+        if (members.isEmpty()) {
+            map.put("result", "成功删除 0 名用户");
+            return map;
+        }
+        List<Long> lockedIds = members.stream().map(User::getId).toList();
+        if (userMapper.countAdminAccounts(lockedIds) > 0) {
+            throw new ServiceException(CExceptionEnum.FORBIDDEN, "请先移除关联的管理员账号");
+        }
+        int deleteCount = userMapper.delete(lockedIds);
+        if (userMapper.countOnline(lockedIds, systemInfo.getTerm()) > 0) {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM, "请先签退在线用户再删除");
+        }
+        for (User member : members) {
+            adminService.audit("删除成员", member.getId().toString());
         }
         map.put("result", "成功删除 " + deleteCount + " 名用户");
         return map;
     }
 
     @Transactional
-    public Map<String, Object> addSingleUser(User user) {
+    public Map<String, Object> addSingleUser(User user, boolean updateOnly) {
         Map<String, Object> map = new HashMap<>();
         String validationError = validateUser(user, true);
         if (validationError != null) {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM, validationError);
         }
 
-        QueryWrapper<User> userQueryWrapper = new QueryWrapper<>();
-        userQueryWrapper.eq("id", user.getId());
-        User userExist = insertMapper.selectOne(userQueryWrapper);
+        User userExist = lockForMemberWrite(user, updateOnly);
 
         String info;
         if (userExist != null) {
@@ -444,6 +452,7 @@ public class UserService {
             List<String> change = getChange(userExist, user);
             if (!change.isEmpty()) {
                 insertMapper.updateById(user);
+                adminService.audit("更新成员", user.getId().toString());
                 info = user.getId() + "(" + user.getName() + "): 更新了数据(" + change + ")";
             } else {
                 info = user.getId() + "(" + user.getName() + "): 数据无变化";
@@ -451,13 +460,49 @@ public class UserService {
         } else {
             user.setRole(0);
             insertMapper.insert(user);
+            adminService.audit("新增成员", user.getId().toString());
             info = user.getId() + "(" + user.getName() + "): 已成功插入";
         }
         map.put("result", info);
         return map;
     }
 
+    private User lockForMemberWrite(User user, boolean updateOnly) {
+        AdminAuthContext.checkDepartment(user.getDept());
+        User existing = userMapper.lockByUserId(user.getId());
+        if (existing == null && updateOnly) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "成员已移除，请刷新列表");
+        }
+        if (existing != null) {
+            AdminAuthContext.checkDepartment(existing.getDept());
+        }
+        if (AdminAuthContext.requireCurrent().dept() != null) {
+            checkMinisterWrite(user, existing);
+        }
+        return existing;
+    }
+
+    private void checkMinisterWrite(User user, User existing) {
+        // 删除成员后历史数据仍按学号关联，只有全局管理员可以恢复这类成员。
+        if (existing == null && userMapper.hasMemberHistory(user.getId())) {
+            throw new ServiceException(CExceptionEnum.FORBIDDEN, "该学号有历史记录，请联系主席团或超级管理员恢复");
+        }
+        boolean changesIdentity = existing == null
+                || !Objects.equals(existing.getName(), user.getName())
+                || !Objects.equals(existing.getEmail(), user.getEmail());
+        if (changesIdentity && userMapper.countAdminAccounts(List.of(user.getId())) > 0) {
+            throw new ServiceException(CExceptionEnum.FORBIDDEN, "管理员姓名和邮箱请由主席团或超级管理员维护");
+        }
+    }
+
     public void exportUsersToCsv(HttpServletResponse response, String grade) throws IOException {
+        String normalizedGrade = (grade == null || grade.isBlank()) ? null : grade.trim();
+        if (normalizedGrade != null && !normalizedGrade.matches("[0-9]{1,4}")) {
+            throw new ServiceException(CExceptionEnum.INVALID_PARAM, "年级格式不正确");
+        }
+        String dept = AdminAuthContext.requireCurrent().dept();
+        List<User> users = userMapper.selectList(normalizedGrade, dept);
+        adminService.audit("导出成员", (dept == null ? "全部部门" : dept) + " · " + users.size() + " 人");
         response.setCharacterEncoding("UTF-8");
         response.setContentType("text/csv; charset=UTF-8");
         response.setHeader("Content-Disposition", "attachment; filename=\"users.csv\"");
@@ -466,7 +511,6 @@ public class UserService {
             String[] header = {"ID", "Name", "Dept", "Location", "Email", "Github ID", "Grade", "Learn"};
             csvWriter.writeNext(header);
 
-            List<User> users = userMapper.selectList(grade);
             for (User user : users) {
                 String[] data = {
                         sanitizeCsvCell(String.valueOf(user.getId())),
@@ -486,8 +530,7 @@ public class UserService {
         }
     }
 
-    @Transactional
-    public void dataDao(MultipartFile file, Map<String, Object> map) {
+    private void dataDao(MultipartFile file, Map<String, Object> map) {
         if (file == null || file.isEmpty()) {
             map.put("info", List.of());
             map.put("result", "上传文件不能为空");
@@ -510,9 +553,7 @@ public class UserService {
                         return;
                     }
 
-                    QueryWrapper<User> userQueryWrapper = new QueryWrapper<>();
-                    userQueryWrapper.eq("id", demoData.getId());
-                    User existing = insertMapper.selectOne(userQueryWrapper);
+                    User existing = lockForMemberWrite(demoData, false);
 
                     if (existing != null) {
                         demoData.setRole(null);
@@ -538,6 +579,7 @@ public class UserService {
             throw new ServiceException(CExceptionEnum.INVALID_PARAM, "读取用户文件失败");
         }
 
+        adminService.audit("批量导入成员", "新增 " + inCount[0] + " 人，更新 " + up[0] + " 人");
         map.put("info", userInfo);
         map.put("result", "总共人数:" + sum[0] + " 修改人数:" + up[0] + " 新增人数:" + inCount[0]);
     }
@@ -613,28 +655,6 @@ public class UserService {
             }
         }
         return info;
-    }
-
-    public String login(Long id, String password) {
-        if (id == null || password == null || password.isBlank()) {
-            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
-        }
-        String expectedPassword = systemInfo.getPassword();
-        if (expectedPassword == null || expectedPassword.isEmpty()) {
-            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
-        }
-        User user = userMapper.selectByUserId(id);
-        if (user == null || user.getRole() == null || user.getRole() <= 0) {
-            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
-        }
-        boolean matched = MessageDigest.isEqual(
-                password.getBytes(StandardCharsets.UTF_8),
-                expectedPassword.getBytes(StandardCharsets.UTF_8)
-        );
-        if (!matched) {
-            throw new ServiceException(CExceptionEnum.LOGIN_FAILED);
-        }
-        return jwtTokenService.generateToken(user.getId(), user.getRole());
     }
 
     private Object lockFor(Long userId) {

@@ -10,7 +10,6 @@ public record ModifyTimeRequest(
         Long userId,
         @NotBlank(message = "time 不能为空")
         String time,
-        String token,
         Integer week
 ) {
 }
