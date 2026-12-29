@@ -10,6 +10,7 @@ import org.sanyuankexie.attendance.common.DTO.RecordDTO;
 import org.sanyuankexie.attendance.common.exception.CExceptionEnum;
 import org.sanyuankexie.attendance.common.exception.ServiceException;
 import org.sanyuankexie.attendance.common.helper.TimeHelper;
+import org.sanyuankexie.attendance.common.security.AdminAuthContext;
 import org.sanyuankexie.attendance.mapper.AttendanceRankMapper;
 import org.sanyuankexie.attendance.mapper.AttendanceRecordMapper;
 import org.sanyuankexie.attendance.model.AttendanceRank;
@@ -34,13 +35,16 @@ public class AttendanceRankService {
     private final AttendanceRecordMapper recordMapper;
     private final SystemInfo systemInfo;
     private final TimeHelper timeHelper;
+    private final AdminService adminService;
 
     public AttendanceRankService(
+            AdminService adminService,
             TimeHelper timeHelper,
             SystemInfo systemInfo,
             AttendanceRankMapper rankMapper,
             AttendanceRecordMapper recordMapper
     ) {
+        this.adminService = adminService;
         this.timeHelper = timeHelper;
         this.systemInfo = systemInfo;
         this.rankMapper = rankMapper;
@@ -51,7 +55,7 @@ public class AttendanceRankService {
         List<RankDTO> rankDTOList = rankMapper.getTopFive(
                 timeHelper.getNowWeek(),
                 systemInfo.getTerm(),
-                systemInfo.getGrade()
+                currentGrade()
         );
         if (rankDTOList == null) {
             return Collections.emptyList();
@@ -74,8 +78,31 @@ public class AttendanceRankService {
         return rankMapper.getTopOldFive(
                 timeHelper.getNowWeek(),
                 systemInfo.getTerm(),
-                systemInfo.getGrade()
+                currentGrade()
         );
+    }
+
+    public List<RankDTO> getRank(String scope) {
+        List<RankDTO> fullRank = rankMapper.getFullRank(
+                timeHelper.getNowWeek(),
+                systemInfo.getTerm(),
+                currentGrade()
+        );
+        if (fullRank == null) {
+            return Collections.emptyList();
+        }
+        String normalizedScope = scope == null ? "" : scope.trim();
+        if ("freshman".equalsIgnoreCase(normalizedScope)) {
+            return fullRank.stream()
+                    .filter(item -> Boolean.FALSE.equals(item.getSenior()))
+                    .toList();
+        }
+        if ("senior".equalsIgnoreCase(normalizedScope)) {
+            return fullRank.stream()
+                    .filter(item -> Boolean.TRUE.equals(item.getSenior()))
+                    .toList();
+        }
+        return fullRank;
     }
 
     public AttendanceRank selectByUserIdAndWeek(Long userId, int week) {
@@ -96,8 +123,8 @@ public class AttendanceRankService {
 
     public ByteArrayOutputStream generateLastWeekRankExcelBytes(String term, int week) {
         int grade = gradeForTerm(term);
-        List<RankExport> newWeekRank = rankMapper.getNewWeekRank(term, week, grade);
-        List<RankExport> oldWeekRank = rankMapper.getOldWeekRank(term, week, grade);
+        List<RankExport> newWeekRank = rankMapper.getNewWeekRank(term, null, week, grade);
+        List<RankExport> oldWeekRank = rankMapper.getOldWeekRank(term, null, week, grade);
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ExcelWriter excelWriter = FastExcel.write(out, RankExport.class).build()) {
@@ -124,10 +151,12 @@ public class AttendanceRankService {
             throw new ServiceException(CExceptionEnum.DATE_ERR);
         }
 
+        String dept = AdminAuthContext.requireCurrent().dept();
         int grade = gradeForTerm(resolvedTerm);
-        List<RankExport> newWeekRank = rankMapper.getNewWeekRank(resolvedTerm, targetWeek, grade);
-        List<RankExport> oldWeekRank = rankMapper.getOldWeekRank(resolvedTerm, targetWeek, grade);
+        List<RankExport> newWeekRank = rankMapper.getNewWeekRank(resolvedTerm, dept, targetWeek, grade);
+        List<RankExport> oldWeekRank = rankMapper.getOldWeekRank(resolvedTerm, dept, targetWeek, grade);
 
+        adminService.audit("导出周报", resolvedTerm + " 第" + targetWeek + "周 · " + (dept == null ? "全部部门" : dept));
         String label = formatTermLabel(resolvedTerm);
         String filename = URLEncoder.encode(label + "第" + targetWeek + "周.xlsx", StandardCharsets.UTF_8);
         resp.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -156,13 +185,17 @@ public class AttendanceRankService {
             throw new ServiceException(CExceptionEnum.DATE_ERR);
         }
 
+        String dept = AdminAuthContext.requireCurrent().dept();
         List<TermRankExport> termRank = rankMapper.getTermRankWithWeeklyStats(
                 resolvedTerm,
+                dept,
                 gradeForTerm(resolvedTerm),
                 startWeek,
                 endWeek
         );
 
+        adminService.audit("导出学期统计", resolvedTerm + " 第" + startWeek + "-" + endWeek
+                + "周 · " + (dept == null ? "全部部门" : dept));
         String label = formatTermLabel(resolvedTerm);
         String filename = URLEncoder.encode(
                 label + "第" + startWeek + "-" + endWeek + "周.xlsx",
@@ -182,12 +215,18 @@ public class AttendanceRankService {
         }
     }
 
+    // Older imports may use four-digit admission years. Ranking queries accept both forms.
+    private int currentGrade() {
+        int grade = systemInfo.getGrade();
+        return grade >= 2000 && grade <= 2099 ? grade - 2000 : grade;
+    }
+
     private int gradeForTerm(String term) {
         if (systemInfo.getTerm().equals(term)) {
-            return systemInfo.getGrade();
+            return currentGrade();
         }
         int years = academicYear(term) - academicYear(systemInfo.getTerm());
-        return systemInfo.getGrade() + years;
+        return currentGrade() + years;
     }
 
     private int academicYear(String term) {

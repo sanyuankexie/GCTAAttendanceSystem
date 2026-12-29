@@ -49,6 +49,12 @@ public class RecordController {
         return ResultHelper.success(rankService.getTopFiveOfOldMan(), "成功获取老人有效排行榜");
     }
 
+    @ConvertTime
+    @GetMapping("/rank")
+    public ResultVO<List<RankDTO>> getRank(@RequestParam(value = "scope", defaultValue = "all") String scope) {
+        return ResultHelper.success(rankService.getRank(scope), "成功获取排行榜");
+    }
+
     @GetMapping("/online")
     public ResultVO<List<RecordDTO>> getIndex() {
         return ResultHelper.success(rankService.getOnlineUserList(), "成功获取在线用户列表");
@@ -72,7 +78,6 @@ public class RecordController {
 
     @GetMapping("/export")
     public void exportRank(
-            @RequestParam(value = "password", required = false) String password,
             @RequestParam(value = "term", required = false) String term,
             @RequestParam(value = "week", required = false) Integer week,
             HttpServletResponse resp
@@ -82,7 +87,6 @@ public class RecordController {
 
     @GetMapping("/export/term")
     public void exportRank1(
-            @RequestParam(value = "password", required = false) String password,
             @RequestParam(value = "term", required = false) String term,
             @RequestParam("start_week") Integer startWeek,
             @RequestParam("end_week") Integer endWeek,

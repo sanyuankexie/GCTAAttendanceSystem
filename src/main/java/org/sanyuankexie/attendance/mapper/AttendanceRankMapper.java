@@ -56,7 +56,7 @@ public interface AttendanceRankMapper {
                    u.name AS user_name, u.dept AS user_dept, u.location AS user_location
             FROM attendance_rank r
             LEFT JOIN `user` u ON u.id = r.user_id
-            WHERE r.week = #{week} AND r.term = #{term} AND u.grade = #{grade}
+            WHERE r.week = #{week} AND r.term = #{term} AND u.grade IN (#{grade}, #{grade} + 2000)
             ORDER BY r.total_time DESC, r.user_id ASC
             LIMIT 10
             """)
@@ -71,7 +71,7 @@ public interface AttendanceRankMapper {
                    u.name AS user_name, u.dept AS user_dept, u.location AS user_location
             FROM attendance_rank r
             LEFT JOIN `user` u ON u.id = r.user_id
-            WHERE r.week = #{week} AND r.term = #{term} AND u.grade < #{grade}
+            WHERE r.week = #{week} AND r.term = #{term} AND (u.grade BETWEEN 0 AND #{grade} - 1 OR u.grade BETWEEN 2000 AND 1999 + #{grade})
             ORDER BY r.total_time DESC, r.user_id ASC
             LIMIT 10
             """)
@@ -90,6 +90,24 @@ public interface AttendanceRankMapper {
             ORDER BY r.total_time DESC, r.user_id ASC
             """)
     List<RankDTO> getAll(@Param("week") int week, @Param("term") String term);
+
+    @Select("""
+            SELECT r.user_id, r.total_time, r.week,
+                   u.name AS user_name, u.dept AS user_dept, u.location AS user_location,
+                   CASE
+                       WHEN u.grade IN (#{grade}, #{grade} + 2000) THEN FALSE
+                       WHEN (u.grade BETWEEN 0 AND #{grade} - 1 OR u.grade BETWEEN 2000 AND 1999 + #{grade}) THEN TRUE
+                   END AS senior
+            FROM attendance_rank r
+            INNER JOIN `user` u ON u.id = r.user_id
+            WHERE r.week = #{week} AND r.term = #{term} AND r.total_time > 0
+            ORDER BY r.total_time DESC, r.user_id ASC
+            """)
+    List<RankDTO> getFullRank(
+            @Param("week") int week,
+            @Param("term") String term,
+            @Param("grade") int grade
+    );
 
     @Insert("""
             INSERT INTO attendance_rank (user_id, week, total_time, term)
@@ -146,11 +164,13 @@ public interface AttendanceRankMapper {
             FROM `user` AS u
             LEFT JOIN attendance_rank AS r
                    ON r.user_id = u.id AND r.week = #{week} AND r.term = #{term}
-            WHERE u.grade = #{grade}
+            WHERE u.grade IN (#{grade}, #{grade} + 2000)
+              AND (#{dept} IS NULL OR u.dept = #{dept})
             ORDER BY COALESCE(r.total_time, 0) DESC, u.id ASC
             """)
     List<RankExport> getNewWeekRank(
             @Param("term") String term,
+            @Param("dept") String dept,
             @Param("week") int week,
             @Param("grade") int grade
     );
@@ -169,12 +189,14 @@ public interface AttendanceRankMapper {
                    ON r.user_id = u.id
                   AND r.term = #{term}
                   AND r.week BETWEEN #{startWeek} AND #{endWeek}
-            WHERE u.grade = #{grade}
+            WHERE u.grade IN (#{grade}, #{grade} + 2000)
+              AND (#{dept} IS NULL OR u.dept = #{dept})
             GROUP BY u.id, u.name, u.dept
             ORDER BY COALESCE(SUM(r.total_time), 0) DESC, u.id ASC
             """)
     List<TermRankExport> getTermRankWithWeeklyStats(
             @Param("term") String term,
+            @Param("dept") String dept,
             @Param("grade") int grade,
             @Param("startWeek") int startWeek,
             @Param("endWeek") int endWeek
@@ -187,11 +209,13 @@ public interface AttendanceRankMapper {
             FROM `user` AS u
             LEFT JOIN attendance_rank AS r
                    ON r.user_id = u.id AND r.week = #{week} AND r.term = #{term}
-            WHERE u.grade < #{grade}
+            WHERE (u.grade BETWEEN 0 AND #{grade} - 1 OR u.grade BETWEEN 2000 AND 1999 + #{grade})
+              AND (#{dept} IS NULL OR u.dept = #{dept})
             ORDER BY COALESCE(r.total_time, 0) DESC, u.id ASC
             """)
     List<RankExport> getOldWeekRank(
             @Param("term") String term,
+            @Param("dept") String dept,
             @Param("week") int week,
             @Param("grade") int grade
     );
@@ -202,7 +226,7 @@ public interface AttendanceRankMapper {
             FROM `user` AS u
             LEFT JOIN attendance_rank AS r
                    ON r.user_id = u.id AND r.term = #{term}
-            WHERE u.grade = #{grade}
+            WHERE u.grade IN (#{grade}, #{grade} + 2000)
             GROUP BY u.id, u.name, u.dept
             ORDER BY COALESCE(SUM(r.total_time), 0) DESC, u.id ASC
             """)
