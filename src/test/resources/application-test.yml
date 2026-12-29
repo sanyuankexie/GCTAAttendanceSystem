@@ -30,7 +30,8 @@ attendance:
   term: "2023_2024_2"
   week: "2024-02-26"
   grade: 23
-  password: test-admin-password
+  bootstrap-id: ""
+  bootstrap-password: ""
   jwt-secret: test-jwt-secret-key-at-least-32-bytes-long
   mail-target: 2023000001
   mail-sender: official@kexie.space

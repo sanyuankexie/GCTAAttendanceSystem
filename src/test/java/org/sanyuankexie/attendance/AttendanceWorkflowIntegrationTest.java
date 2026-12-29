@@ -498,7 +498,12 @@ class AttendanceWorkflowIntegrationTest extends AbstractIntegrationTest {
             Future<Void> modifyFuture = executor.submit(() -> {
                 ready.countDown();
                 assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
-                userService.modifyTimeInternal("add", STUDENT_USER_ID, "2.00", TEST_CURRENT_WEEK, ADMIN_USER_ID);
+                asAdmin();
+                try {
+                    userService.modifyTimeInternal("add", STUDENT_USER_ID, "2.00", TEST_CURRENT_WEEK, ADMIN_USER_ID);
+                } finally {
+                    org.sanyuankexie.attendance.common.security.AdminAuthContext.clear();
+                }
                 return null;
             });
 

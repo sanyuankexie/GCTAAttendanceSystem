@@ -8,6 +8,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.mockito.Mockito;
 import org.sanyuankexie.attendance.common.helper.TimeHelper;
 import org.sanyuankexie.attendance.common.security.AdminAuthContext;
+import org.sanyuankexie.attendance.common.security.AdminPrincipal;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.sanyuankexie.attendance.common.security.JwtTokenService;
 import org.sanyuankexie.attendance.model.User;
 import org.sanyuankexie.attendance.service.UserService;
@@ -35,6 +37,7 @@ public abstract class AbstractIntegrationTest {
 
     protected static final String TEST_TERM = "2023_2024_2";
     protected static final String TEST_ADMIN_PASSWORD = "test-admin-password";
+    private static final String HASH = new BCryptPasswordEncoder(4).encode(TEST_ADMIN_PASSWORD);
     protected static final int TEST_CURRENT_WEEK = 5;
     protected static final long ADMIN_USER_ID = 2022000001L;
     protected static final long STUDENT_USER_ID = 2023000001L;
@@ -63,6 +66,8 @@ public abstract class AbstractIntegrationTest {
     @BeforeEach
     void resetTestState() {
         AdminAuthContext.clear();
+        jdbcTemplate.execute("DELETE FROM admin_log");
+        jdbcTemplate.execute("DELETE FROM admin_account");
         jdbcTemplate.execute("DELETE FROM appeal_record");
         jdbcTemplate.execute("DELETE FROM attendance_record");
         jdbcTemplate.execute("DELETE FROM attendance_rank");
@@ -115,6 +120,7 @@ public abstract class AbstractIntegrationTest {
                 "后端开发",
                 2
         );
+        insertAccount(ADMIN_USER_ID, 2, null);
         return userService.getUserByUserId(ADMIN_USER_ID);
     }
 
@@ -133,11 +139,27 @@ public abstract class AbstractIntegrationTest {
         return userService.getUserByUserId(STUDENT_USER_ID);
     }
 
+    protected void insertAccount(long id, int role, String dept) {
+        jdbcTemplate.update("""
+                INSERT INTO admin_account(user_id, role, dept, password_hash, session_version)
+                VALUES (?, ?, ?, ?, 'test-session')
+                """, id, role, dept, HASH);
+    }
+
+    protected String ministerBearer(long id, String dept) {
+        insertAccount(id, 3, dept);
+        return "Bearer " + jwtTokenService.generateToken(new AdminPrincipal(id, 3, dept, "test-session"));
+    }
+
+    protected void asAdmin() {
+        AdminAuthContext.set(new AdminPrincipal(ADMIN_USER_ID, 2, null, "test-session"));
+    }
+
     protected String adminBearerHeader() {
-        return "Bearer " + jwtTokenService.generateToken(ADMIN_USER_ID, 2);
+        return "Bearer " + jwtTokenService.generateToken(new AdminPrincipal(ADMIN_USER_ID, 2, null, "test-session"));
     }
 
     protected String studentBearerHeader() {
-        return "Bearer " + jwtTokenService.generateToken(STUDENT_USER_ID, 0);
+        return "Bearer " + jwtTokenService.generateToken(new AdminPrincipal(STUDENT_USER_ID, 0, null, "test-session"));
     }
 }

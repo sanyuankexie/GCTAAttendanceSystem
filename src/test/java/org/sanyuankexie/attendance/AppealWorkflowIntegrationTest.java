@@ -152,7 +152,7 @@ class AppealWorkflowIntegrationTest extends AbstractIntegrationTest {
         String appealId = objectMapper.readTree(uploadResult.getResponse().getContentAsString())
                 .get("data").asText();
 
-        // Department manager (role == 2 for 软件部) receives async reminder email
+        // Without a department manager, the presidium receives the reminder.
         verify(javaMailSender, timeout(3000).atLeastOnce()).send(any(MimeMessage.class));
 
         // Paginate query with huge pageSize=999999 must be capped at 100 safely

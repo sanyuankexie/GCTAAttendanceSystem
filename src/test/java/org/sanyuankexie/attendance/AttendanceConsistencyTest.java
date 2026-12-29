@@ -35,6 +35,7 @@ class AttendanceConsistencyTest extends AbstractIntegrationTest {
         userService.signOut(STUDENT_USER_ID);
         assertThat(jdbcTemplate.queryForObject("SELECT status FROM attendance_record WHERE id='old'", Integer.class))
                 .isEqualTo(1);
+        asAdmin();
         userService.deleteUser(String.valueOf(STUDENT_USER_ID));
         assertThat(userService.getUserByUserId(STUDENT_USER_ID)).isNull();
     }
@@ -43,6 +44,7 @@ class AttendanceConsistencyTest extends AbstractIntegrationTest {
     void ledgerReflectsActualChangesIncludingReductionsAndClamping() {
         insertDefaultStudent();
         insertDefaultAdmin();
+        asAdmin();
         adjust("set", "10");
         adjust("set", "8");
         adjust("set", "8");

@@ -19,11 +19,11 @@ class JwtTokenServiceTest {
 
     private static final String SECRET = "unit-test-secret-key-32-bytes-minimum";
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final JwtTokenService jwtTokenService = new JwtTokenService(objectMapper, SECRET, "fallback-pass");
+    private final JwtTokenService jwtTokenService = new JwtTokenService(objectMapper, SECRET);
 
     @Test
     void generateAndParseValidTokenReturnsPrincipal() {
-        String token = jwtTokenService.generateToken(2022000001L, 2);
+        String token = jwtTokenService.generateToken(new AdminPrincipal(2022000001L, 2, null, "session"));
 
         assertThat(token).isNotBlank();
         assertThat(token.split("\\.")).hasSize(3);
@@ -36,7 +36,7 @@ class JwtTokenServiceTest {
 
     @Test
     void rejectsTamperedSignature() {
-        String token = jwtTokenService.generateToken(2022000001L, 2);
+        String token = jwtTokenService.generateToken(new AdminPrincipal(2022000001L, 2, null, "session"));
         String[] parts = token.split("\\.");
         char flipped = parts[2].charAt(0) == 'a' ? 'b' : 'a';
         String tampered = parts[0] + "." + parts[1] + "." + flipped + parts[2].substring(1);
@@ -46,7 +46,7 @@ class JwtTokenServiceTest {
 
     @Test
     void rejectsTamperedPayload() throws Exception {
-        String token = jwtTokenService.generateToken(2022000001L, 0);
+        String token = jwtTokenService.generateToken(new AdminPrincipal(2022000001L, 0, null, "session"));
         String[] parts = token.split("\\.");
 
         ObjectNode forgedPayload = objectMapper.createObjectNode();
@@ -63,8 +63,8 @@ class JwtTokenServiceTest {
 
     @Test
     void rejectsTokenSignedWithDifferentSecret() {
-        JwtTokenService otherService = new JwtTokenService(objectMapper, "different-secret-key-value", "");
-        String foreignToken = otherService.generateToken(2022000001L, 2);
+        JwtTokenService otherService = new JwtTokenService(objectMapper, "different-secret-key-value");
+        String foreignToken = otherService.generateToken(new AdminPrincipal(2022000001L, 2, null, "session"));
 
         assertThat(jwtTokenService.parseToken(foreignToken)).isEmpty();
     }
@@ -95,6 +95,7 @@ class JwtTokenServiceTest {
         ObjectNode payloadNode = objectMapper.createObjectNode();
         payloadNode.put("sub", "2022000001");
         payloadNode.put("role", 2);
+        payloadNode.put("ver", "test-session");
         payloadNode.put("iat", pastExp - 3600);
         payloadNode.put("exp", pastExp);
         String payload = Base64.getUrlEncoder().withoutPadding()
@@ -111,22 +112,11 @@ class JwtTokenServiceTest {
     }
 
     @Test
-    void derivesFallbackSigningKeyWhenJwtSecretIsBlank() {
-        JwtTokenService fallbackService = new JwtTokenService(objectMapper, "   ", "my-admin-pass");
-        String token = fallbackService.generateToken(2022999999L, 1);
+    void generatesDistinctRandomSigningKeysWhenSecretIsBlank() {
+        JwtTokenService instanceA = new JwtTokenService(objectMapper, "");
+        JwtTokenService instanceB = new JwtTokenService(objectMapper, "   ");
 
-        Optional<AdminPrincipal> parsed = fallbackService.parseToken(token);
-        assertThat(parsed).isPresent();
-        assertThat(parsed.get().userId()).isEqualTo(2022999999L);
-        assertThat(parsed.get().role()).isEqualTo(1);
-    }
-
-    @Test
-    void generatesDistinctRandomSigningKeysWhenBothSecretAndPasswordAreBlank() {
-        JwtTokenService instanceA = new JwtTokenService(objectMapper, "", "");
-        JwtTokenService instanceB = new JwtTokenService(objectMapper, "   ", "   ");
-
-        String tokenA = instanceA.generateToken(2022000001L, 2);
+        String tokenA = instanceA.generateToken(new AdminPrincipal(2022000001L, 2, null, "session"));
         assertThat(instanceA.parseToken(tokenA)).isPresent();
         assertThat(instanceB.parseToken(tokenA)).isEmpty();
     }

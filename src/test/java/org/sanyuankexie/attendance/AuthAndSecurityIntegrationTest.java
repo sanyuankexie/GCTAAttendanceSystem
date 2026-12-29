@@ -129,7 +129,7 @@ class AuthAndSecurityIntegrationTest extends AbstractIntegrationTest {
         insertDefaultAdmin();
         insertDefaultStudent();
 
-        String tamperedToken = "Bearer " + jwtTokenService.generateToken(ADMIN_USER_ID, 2) + "tampered";
+        String tamperedToken = "Bearer " + jwtTokenService.generateToken(new AdminPrincipal(ADMIN_USER_ID, 2, null, "test-session")) + "tampered";
         String studentToken = studentBearerHeader();
 
         List<Supplier<MockHttpServletRequestBuilder>> adminEndpoints = List.of(
@@ -278,8 +278,8 @@ class AuthAndSecurityIntegrationTest extends AbstractIntegrationTest {
                 loginResult.getResponse().getContentAsString()
         ).get("data").asText();
 
-        // Demote admin to regular student (role = 0) in DB
-        jdbcTemplate.update("UPDATE `user` SET role = 0 WHERE id = ?", ADMIN_USER_ID);
+        // Disable this account without changing the legacy member role.
+        jdbcTemplate.update("UPDATE admin_account SET enabled = FALSE WHERE user_id = ?", ADMIN_USER_ID);
 
         String modifyPayload = objectMapper.writeValueAsString(Map.of(
                 "operation", "add",
@@ -298,8 +298,8 @@ class AuthAndSecurityIntegrationTest extends AbstractIntegrationTest {
         // Issue a valid JWT for a second admin, then delete that admin from DB
         long deletedAdminId = 2022000099L;
         insertUser(deletedAdminId, "TempAdmin", "软件部", "5111", "tempadmin@kexie.space", "ta", 22, "Java", 2);
-        String deletedAdminBearer = "Bearer " + jwtTokenService.generateToken(deletedAdminId, 2);
-        jdbcTemplate.update("DELETE FROM `user` WHERE id = ?", deletedAdminId);
+        String deletedAdminBearer = ministerBearer(deletedAdminId, "软件部");
+        jdbcTemplate.update("DELETE FROM admin_account WHERE user_id = ?", deletedAdminId);
 
         mockMvc.perform(post("/api/user/modify")
                         .header("Authorization", deletedAdminBearer)

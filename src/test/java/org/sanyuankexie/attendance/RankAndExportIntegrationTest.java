@@ -420,4 +420,133 @@ class RankAndExportIntegrationTest extends AbstractIntegrationTest {
         assertThat(rankCount).isEqualTo(0);
         assertThat(recordCount).isEqualTo(0);
     }
+
+    @Test
+    void unknownAndFutureGradesStayOnlyInFullRankAndEqualHoursHaveStableOrder() throws Exception {
+        Integer[] grades = {null, 24, 2022, 2023, 22, 23};
+        for (int i = grades.length - 1; i >= 0; i--) {
+            long id = 2023000300L + i;
+            insertUser(id, "Member" + i, "软件部", "5111", i + "@example.org", null, grades[i], "Java", 0);
+            jdbcTemplate.update("INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                    id, TEST_CURRENT_WEEK, 3600000, TEST_TERM);
+        }
+        mockMvc.perform(get("/api/record/rank"))
+                .andExpect(jsonPath("$.data.length()").value(6))
+                .andExpect(jsonPath("$.data[0].userName").value("Member0"))
+                .andExpect(jsonPath("$.data[0].senior").doesNotExist())
+                .andExpect(jsonPath("$.data[1].senior").doesNotExist());
+        mockMvc.perform(get("/api/record/rank").param("scope", "freshman"))
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].userName").value("Member3"))
+                .andExpect(jsonPath("$.data[1].userName").value("Member5"));
+        mockMvc.perform(get("/api/record/rank").param("scope", "senior"))
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].userName").value("Member2"))
+                .andExpect(jsonPath("$.data[1].userName").value("Member4"));
+        mockMvc.perform(get("/api/record/topFive"))
+                .andExpect(jsonPath("$.data.length()").value(2));
+        mockMvc.perform(get("/api/record/topFive").param("old-man", "true"))
+                .andExpect(jsonPath("$.data.length()").value(2));
+    }
+
+    @Test
+    void fullRankReturnsAllActiveMembersWithoutLimitAndFiltersByScope() throws Exception {
+        for (int i = 1; i <= 12; i++) {
+            long id = 2023000100L + i;
+            String location = i == 1 ? "5109" : "5111";
+            insertUser(id, "Fresh" + i, "软件部", location, "fr" + i + "@kexie.space", "gfr" + i, 23, "Java", 0);
+            long hours = 15L - i;
+            jdbcTemplate.update(
+                    "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                    id, TEST_CURRENT_WEEK, hours * 3_600_000L, TEST_TERM
+            );
+        }
+
+        insertUser(2022000201L, "SeniorTop", "软件部", "5111", "st@kexie.space", "gst", 22, "Go", 2);
+        insertUser(2022000202L, "SeniorMid", "硬件部", "5108", "sm@kexie.space", "gsm", 22, "嵌入式", 2);
+        insertUser(2021000203L, "SeniorLow", "多媒体部", "5109", "sl@kexie.space", "gsl", 21, "设计", 4);
+        jdbcTemplate.update(
+                "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                2022000201L, TEST_CURRENT_WEEK, 16L * 3_600_000L, TEST_TERM
+        );
+        jdbcTemplate.update(
+                "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                2022000202L, TEST_CURRENT_WEEK, 37_800_000L, TEST_TERM
+        );
+        jdbcTemplate.update(
+                "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                2021000203L, TEST_CURRENT_WEEK, 2L * 3_600_000L, TEST_TERM
+        );
+
+        insertUser(2023000199L, "ZeroFresh", "软件部", "5111", "zf@kexie.space", "gzf", 23, "Java", 0);
+        insertUser(2022000299L, "ZeroSenior", "软件部", "5111", "zs@kexie.space", "gzs", 22, "Go", 2);
+        jdbcTemplate.update(
+                "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                2023000199L, TEST_CURRENT_WEEK, 0L, TEST_TERM
+        );
+        jdbcTemplate.update(
+                "INSERT INTO attendance_rank (user_id, week, total_time, term) VALUES (?, ?, ?, ?)",
+                2022000299L, TEST_CURRENT_WEEK, 0L, TEST_TERM
+        );
+
+        MvcResult allResult = mockMvc.perform(get("/api/record/rank"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.length()").value(15))
+                .andExpect(jsonPath("$.data[0].userId").value(2022000201L))
+                .andExpect(jsonPath("$.data[0].totalTime").value("16.00"))
+                .andExpect(jsonPath("$.data[0].senior").value(true))
+                .andExpect(jsonPath("$.data[1].userId").value(2023000101L))
+                .andExpect(jsonPath("$.data[1].totalTime").value("14.00"))
+                .andExpect(jsonPath("$.data[1].senior").value(false))
+                .andExpect(jsonPath("$.data[5].userId").value(2022000202L))
+                .andExpect(jsonPath("$.data[5].totalTime").value("10.50"))
+                .andExpect(jsonPath("$.data[5].senior").value(true))
+                .andExpect(jsonPath("$.data[14].userId").value(2021000203L))
+                .andExpect(jsonPath("$.data[14].totalTime").value("2.00"))
+                .andExpect(jsonPath("$.data[14].senior").value(true))
+                .andReturn();
+
+        var allData = objectMapper.readTree(allResult.getResponse().getContentAsString()).get("data");
+        double prevHours = Double.MAX_VALUE;
+        int seniorCount = 0;
+        int freshmanCount = 0;
+        for (var node : allData) {
+            double hours = Double.parseDouble(node.get("totalTime").asText());
+            assertThat(hours).isGreaterThan(0.0).isLessThanOrEqualTo(prevHours);
+            prevHours = hours;
+            long uid = node.get("userId").asLong();
+            assertThat(uid).isNotIn(2023000199L, 2022000299L);
+            if (node.get("senior").asBoolean()) {
+                seniorCount++;
+            } else {
+                freshmanCount++;
+            }
+        }
+        assertThat(seniorCount).isEqualTo(3);
+        assertThat(freshmanCount).isEqualTo(12);
+
+        MvcResult freshmanResult = mockMvc.perform(get("/api/record/rank").param("scope", "freshman"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.length()").value(12))
+                .andExpect(jsonPath("$.data[0].userId").value(2023000101L))
+                .andExpect(jsonPath("$.data[11].userId").value(2023000112L))
+                .andReturn();
+        for (var node : objectMapper.readTree(freshmanResult.getResponse().getContentAsString()).get("data")) {
+            assertThat(node.get("senior").asBoolean()).isFalse();
+        }
+
+        MvcResult seniorResult = mockMvc.perform(get("/api/record/rank").param("scope", "senior"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.length()").value(3))
+                .andExpect(jsonPath("$.data[0].userId").value(2022000201L))
+                .andExpect(jsonPath("$.data[1].userId").value(2022000202L))
+                .andExpect(jsonPath("$.data[2].userId").value(2021000203L))
+                .andReturn();
+        for (var node : objectMapper.readTree(seniorResult.getResponse().getContentAsString()).get("data")) {
+            assertThat(node.get("senior").asBoolean()).isTrue();
+        }
+    }
 }
