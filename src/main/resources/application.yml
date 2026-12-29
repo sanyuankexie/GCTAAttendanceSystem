@@ -64,7 +64,8 @@ attendance:
   term: ${ATTENDANCE_TERM:2023_2024_2}
   week: ${ATTENDANCE_WEEK:2024-02-26}
   grade: ${ATTENDANCE_GRADE:23}
-  password: ${ATTENDANCE_PASSWORD:}
+  bootstrap-id: ${ATTENDANCE_BOOTSTRAP_ID:}
+  bootstrap-password: ${ATTENDANCE_BOOTSTRAP_PASSWORD:}
   jwt-secret: ${ATTENDANCE_JWT_SECRET:}
   mail-target: ${ATTENDANCE_MAIL_TARGET:}
   mail-sender: ${ATTENDANCE_MAIL_SENDER:official@kexie.space}

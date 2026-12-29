@@ -12,9 +12,7 @@ public class SystemInfo {
     private String week;
     private String term;
     private int grade;
-    private String password;
     private Long mailTarget;
-    private String jwtSecret;
     private String mailSender = "official@kexie.space";
     private String minioPublicUrl;
 }
